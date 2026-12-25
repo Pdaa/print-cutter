@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Print Cutter</title>
+<meta name="claude:search" content="A browser tool that cuts a 3D model (STL, OBJ or 3MF) into parts for FDM 3D printing. It checks and repairs the mesh, finds the cuts that remove the most support and make every part fit the printer, turns each part to its best side, adds pins, and packs the parts on print plates for 3MF or STL. Cuts can also be placed or drawn by hand. Styled as a green-phosphor terminal. Also known as a model splitter or part cutter.">
+<meta name="description" content="Cut a 3D model into parts that fit your printer and need little or no support, turned the right way up and packed on plates.">
+<style>
+/* VOICE: an old green-phosphor terminal, same as the Slice Maker and the Vase Mode Generator. One colour: green on black, monospace, square edges.
+   PICTURE: the model in pieces, glowing green, over the printer's bed; the parts list below.
+   LAYOUT: controls column left, stage right; stacked below 860px. */
+:root{color-scheme:dark;--bg:#000;--panel:#010801;--line:#0d4a1c;--ink:#39ff6a;--mute:#22b04a;--acc:#39ff6a;--dim:#03170a;--glow:0 0 6px rgba(57,255,106,.45)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 ui-monospace,"SF Mono",Menlo,Consolas,"Liberation Mono","Courier New",monospace;overflow-x:clip;text-shadow:var(--glow)}
+body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:9;background:repeating-linear-gradient(to bottom,rgba(0,0,0,0) 0 2px,rgba(0,0,0,.22) 2px 3px)}
+.stage{position:relative;z-index:10}   /* the preview sits above the scanlines, so it shows without stripes */
+h1,h2{font-family:inherit;font-weight:700;margin:0}
+::selection{background:var(--acc);color:#000}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.top{padding:22px max(4vw,16px) 6px;display:flex;flex-wrap:wrap;gap:6px 18px;align-items:baseline}
+.top h1{font-size:clamp(22px,2.8vw,32px);line-height:1.1;letter-spacing:.02em}
+.top h1::before{content:"> ";color:var(--mute)}
+.cursor{display:inline-block;width:.6em;height:1em;margin-left:.15em;vertical-align:-.12em;background:var(--ink);box-shadow:var(--glow);animation:blink 1.06s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.ver{font-size:13px;color:var(--mute)}
+.app{display:grid;grid-template-columns:350px minmax(0,1fr);gap:20px;padding:14px max(4vw,16px) 40px;max-width:1500px}
+@media(max-width:860px){.app{grid-template-columns:minmax(0,1fr)}.stagecol{order:-1}}
+.panel{background:var(--panel);border:1px solid var(--line);padding:16px}
+.ctl{display:grid;gap:18px;align-content:start}
+.grp h2,.sheethead h2{font-size:13px;margin-bottom:8px;text-transform:uppercase;letter-spacing:.08em}
+.grp h2::before,.sheethead h2::before{content:"## ";color:var(--mute)}
+.seg{display:flex;flex-wrap:wrap;gap:6px}
+.seg button,.btn{font:inherit;font-size:13px;color:var(--ink);background:transparent;border:1px solid var(--line);border-radius:0;padding:8px 11px;min-height:38px;cursor:pointer;text-shadow:inherit}
+.seg button:hover,.btn:hover{border-color:var(--ink)}
+.seg button[aria-pressed=true],.btn[aria-pressed=true]{background:var(--acc);color:#000;border-color:var(--acc);font-weight:700;text-shadow:none;box-shadow:var(--glow)}
+.btn:disabled{opacity:.4;cursor:default}
+button:focus-visible,input:focus-visible,label:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.row{display:grid;grid-template-columns:7.2em minmax(0,1fr) 4.6em;gap:8px;align-items:center;margin:5px 0;color:var(--mute)}
+.row output{text-align:right;color:var(--ink);font-variant-numeric:tabular-nums;white-space:nowrap}
+input[type=range]{width:100%;accent-color:var(--acc)}
+.chk{display:flex;gap:8px;align-items:center;color:var(--mute);margin:6px 0}
+.chk input{width:18px;height:18px;accent-color:var(--acc)}
+.note{font-size:13px;color:var(--mute);margin:6px 0 0}
+.hide{display:none!important}
+.drop{display:block;border:1px dashed var(--line);padding:12px;text-align:center;cursor:pointer;margin-bottom:8px}
+.drop:hover,.drop.over{border-color:var(--ink);background:var(--dim)}
+.drop b{font-weight:700}
+.warn{color:var(--ink);font-weight:700}
+.warn::before{content:"!! "}
+/* stage */
+.stage{position:relative;background:#000;border:1px solid var(--line);aspect-ratio:4/3;max-height:70vh;width:100%;overflow:hidden}
+@media(max-width:600px){.stage{aspect-ratio:1/1}}
+.stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
+.legend{position:absolute;right:14px;top:10px;font-size:13px;color:var(--mute);pointer-events:none}
+.bar{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:center;padding:12px 0}
+.rand{border-color:var(--acc)}
+.asm{grid-template-columns:auto minmax(0,1fr) 13em;margin:0 0 10px}
+.asm output{text-align:left}
+.dl{background:var(--acc);color:#000;border-color:var(--acc);font-weight:700;padding:10px 18px;text-shadow:none;box-shadow:var(--glow)}
+.dl::before{content:"[ "}.dl::after{content:" ]"}
+.stats{color:var(--mute);font-size:13px;font-variant-numeric:tabular-nums;line-height:1.7}
+.stats b{color:var(--ink);font-weight:400}
+/* numbers, progress, parts */
+input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;border:1px solid var(--line);padding:6px 8px;min-height:38px;text-shadow:inherit}
+.big{width:100%;margin-top:8px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+.labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.labels span{position:absolute;left:0;top:0;font-size:13px;font-weight:700;padding:0 5px;background:rgba(0,0,0,.72);border:1px solid var(--line);white-space:nowrap}
+.labels span.on{background:var(--acc);color:#000;text-shadow:none}
+.busy{position:absolute;left:14px;bottom:12px;background:#000;border:1px solid var(--ink);padding:6px 10px;font-size:13px;display:flex;gap:12px;align-items:center}
+.busy button{font:inherit;color:inherit;background:none;border:1px solid var(--line);cursor:pointer;min-height:30px;padding:2px 10px}
+.stage.aim canvas{cursor:crosshair}
+#drawn{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+.parts{margin-top:18px;border:1px solid var(--line);max-height:420px;overflow:auto}
+.parts table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+.parts th{position:sticky;top:0;background:var(--panel);text-align:left;color:var(--mute);font-weight:400}
+.parts th,.parts td{padding:7px 10px;border-bottom:1px solid var(--dim);white-space:nowrap}
+.parts tbody tr{cursor:pointer}.parts tbody tr:hover{background:var(--dim)}
+.parts tr.on,.parts tbody tr.on:hover{background:var(--acc);color:#000;text-shadow:none}
+.parts button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-shadow:inherit}
+.sel{margin:16px 0 0}
+.row{grid-template-columns:7.2em minmax(0,1fr) 5.4em}
+/* the model stays in sight while you use the settings */
+@media(min-width:861px){.ctl{position:sticky;top:10px;max-height:calc(100vh - 20px);overflow-y:auto;scrollbar-color:var(--line) #000}.stage{max-height:62vh}}
+@media(max-width:860px){.stagecol{display:contents}.stagecol>*{order:-1}.stage{position:sticky;top:0;order:-2;aspect-ratio:auto;height:44vh}.app{gap:10px}}
+</style>
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.min.js?v=1.0.0" } }
+</script>
+</head>
+<body>
+<header class="top">
+  <h1>print_cutter<span class="cursor" aria-hidden="true"></span></h1><span class="ver" id="ver"></span>
+</header>
+<main class="app">
+<section class="panel ctl" aria-label="Settings">
+  <div class="grp"><h2>Model</h2>
+    <label class="drop" id="drop" tabindex="0"><input type="file" id="file" accept=".stl,.obj,.3mf" hidden><b>[ Open STL / OBJ / 3MF ]</b><br><span class="note" id="fname">or drop a file here</span></label>
+    <div class="seg" id="demos"></div>
+    <div class="row"><span>Up axis</span><div class="seg" id="up"></div><span></span></div>
+    <div class="row"><label for="height">Height</label><input type="number" id="height" min="1" max="5000" step="1"><output>mm</output></div>
+    <p class="note" id="mesh"></p>
+  </div>
+  <div class="grp"><h2>Printer</h2>
+    <div class="seg" id="presets"></div>
+    <div class="row"><span>Bed width</span><input type="range" data-k="bw" min="80" max="600" step="1" data-u="mm" aria-label="Bed width"><output></output></div>
+    <div class="row"><span>Bed depth</span><input type="range" data-k="bd" min="80" max="600" step="1" data-u="mm" aria-label="Bed depth"><output></output></div>
+    <div class="row"><span>Height</span><input type="range" data-k="bh" min="80" max="600" step="1" data-u="mm" aria-label="Print height"><output></output></div>
+    <div class="row"><span>Overhang</span><input type="range" data-k="overhang" min="30" max="75" step="1" data-u="°" aria-label="Steepest overhang without support"><output></output></div>
+    <p class="note">The steepest overhang your printer manages without support, measured from vertical.</p>
+  </div>
+  <div class="grp"><h2>Auto cut</h2>
+    <div class="seg" id="goal"></div>
+    <p class="note" id="goalhint"></p>
+    <div class="row"><span>Max parts</span><input type="range" data-k="max" min="2" max="40" step="1" aria-label="Most parts"><output></output></div>
+    <button class="btn dl big" id="auto">Auto cut</button>
+  </div>
+  <div class="grp"><h2>Manual cut</h2>
+    <div class="seg" id="axis"><button data-v="z">Level</button><button data-v="x">Left-right</button><button data-v="y">Front-back</button><button id="draw" aria-pressed="false">Draw a line</button></div>
+    <div class="row"><span>Position</span><input type="range" id="pos" min="0" max="100" step="0.1" value="50" aria-label="Cut position"><output id="poso"></output></div>
+    <div class="row"><span>Tilt</span><input type="range" id="tilt" min="-90" max="90" step="1" value="0" aria-label="Cut tilt"><output id="tilto"></output></div>
+    <div class="row"><span>Swing</span><input type="range" id="swing" min="-90" max="90" step="1" value="0" aria-label="Cut swing"><output id="swingo"></output></div>
+    <p class="note" id="cuthint"></p>
+    <div class="two"><button class="btn rand" id="cut">Cut here</button><button class="btn" id="hideplane">Hide plane</button></div>
+  </div>
+  <div class="grp"><h2>Joints</h2>
+    <div class="seg" id="joint"></div>
+    <p class="note" id="jointhint"></p>
+    <div class="row" data-show="pins"><span>Pin Ø</span><input type="range" data-k="pinD" min="3" max="12" step="0.5" data-u="mm" aria-label="Pin diameter"><output></output></div>
+    <div class="row" data-show="pins"><span>Pin length</span><input type="range" data-k="pinL" min="8" max="40" step="1" data-u="mm" aria-label="Pin length"><output></output></div>
+    <div class="row" data-show="pins filament"><span>Play</span><input type="range" data-k="play" min="0" max="0.5" step="0.05" data-u="mm2" aria-label="Play around the pin"><output></output></div>
+  </div>
+</section>
+<section class="stagecol">
+  <div class="stage" id="stage"><canvas id="c3d"></canvas><div class="labels" id="labels"></div><svg id="drawn" aria-hidden="true"><line stroke="#39ff6a" stroke-width="2" stroke-dasharray="6 4" visibility="hidden"/></svg><span class="legend" id="legend"></span><div class="busy" id="busy" role="status"><span id="busyt">loading</span><button id="stop" class="hide">Stop</button></div></div>
+  <div class="bar">
+    <div class="seg" id="view"></div>
+    <button class="btn" id="over" aria-pressed="false">Overhangs</button>
+    <span style="flex:1"></span>
+    <button class="btn" id="undo" disabled>Undo</button>
+    <button class="btn" id="redo" disabled>Redo</button>
+    <button class="btn" id="reset" disabled>Start over</button>
+  </div>
+  <div class="row asm" id="spreadrow"><span>Spread</span><input type="range" id="spread" min="0" max="200" step="1" value="100" aria-label="Spread the parts apart"><output id="spreado"></output></div>
+  <div class="stats" id="stats"></div>
+  <div class="stats" id="warns" aria-live="polite"></div>
+  <div class="bar">
+    <button class="btn dl" id="dlplates">Download 3MF</button>
+    <button class="btn" id="dlparts">STL parts</button>
+    <button class="btn" id="link">Copy link</button>
+  </div>
+  <div class="bar sel" id="selbar"><span class="stats" id="selname"></span>
+    <button class="btn" id="join">Join back</button>
+    <button class="btn" id="lay" aria-pressed="false">Lay on a face</button>
+    <button class="btn" id="autoturn">Auto turn</button>
+    <button class="btn" id="autoone">Auto cut this part</button>
+  </div>
+  <div class="parts"><table><thead><tr><th>part</th><th>size on the bed, mm</th><th>support</th><th>plate</th></tr></thead><tbody id="parts"></tbody></table></div>
+  <div class="stats" id="support"></div>
+</section>
+</main>
+<script src="support.js?v=1.0.0" data-app="print-cutter"></script>
+<script src="head.js?v=1.0.0"></script>
+<script type="module" src="app.js?v=1.0.0"></script>
+</body>
+</html>

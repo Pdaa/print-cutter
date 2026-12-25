@@ -1,0 +1,529 @@
+// The geometry behind Print Cutter: repair, analysis, cutting, turning, joints and packing.
+// Works on solids from the Manifold library (vendor/manifold.js). Units are mm, Z is up.
+import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.0.0';
+
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const mul = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+const unit = a => { const l = Math.hypot(...a) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+// two directions square to w, so that (u, v, w) is a right-handed frame
+export function frame(w) { const u = unit(cross(Math.abs(w[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0], w)); return [u, cross(w, u)]; }
+const DOWN = [0, 0, -1];
+
+export const DEFAULTS = {
+  bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12,
+  joint: 'pins', pinD: 6, pinL: 16, play: 0.15
+};
+const MARGIN = 4, GAP = 5;   // free edge around the bed, and the space between parts
+const PER_PIECE = { fit: Infinity, balanced: 0.05, least: 0.012 };   // what one more piece must save, as a share of the model's volume
+
+export function makeEngine(M, Reducer) {
+  const { Manifold, CrossSection, Mesh } = M;
+  let S = { ...DEFAULTS }, root = null, state = null, past = [], future = [], made = [], nextId = 1, info = null, total = 1, cancelled = false, cache = new Map(), result = null;
+
+  /* ---------- meshes ---------- */
+  const meshOf = man => { const m = man.getMesh(), n = m.numProp; let v = m.vertProperties;
+    if (n !== 3) { const w = new Float32Array(v.length / n * 3); for (let i = 0, j = 0; i < v.length; i += n) { w[j++] = v[i]; w[j++] = v[i + 1]; w[j++] = v[i + 2]; } v = w; }
+    return { verts: v, tris: m.triVerts }; };
+  const solidOf = (verts, tris) => {
+    const mesh = new Mesh({ numProp: 3, vertProperties: Float32Array.from(verts), triVerts: Uint32Array.from(tris) });
+    const m = new Manifold(mesh), st = m.status();
+    if ((st.value ?? st) !== 0 && st !== 'NoError') { m.delete(); throw new Error('not a solid'); }
+    if (m.isEmpty()) { m.delete(); throw new Error('empty'); }
+    return m;
+  };
+  function weld(pos) {
+    let lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+    for (let i = 0; i < pos.length; i++) { const k = i % 3, x = pos[i]; if (!Number.isFinite(x)) throw new Error('The file has broken coordinates.'); if (x < lo[k]) lo[k] = x; if (x > hi[k]) hi[k] = x; }
+    const q = 1 / (Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) * 2e-6 || 1), map = new Map(), verts = [], tris = [], ids = [0, 0, 0];
+    for (let i = 0; i < pos.length; i += 9) {
+      for (let k = 0; k < 3; k++) {
+        const x = pos[i + k * 3], y = pos[i + k * 3 + 1], z = pos[i + k * 3 + 2];
+        const key = Math.round((x - lo[0]) * q) + ',' + Math.round((y - lo[1]) * q) + ',' + Math.round((z - lo[2]) * q);
+        let id = map.get(key);
+        if (id === undefined) { id = verts.length / 3; map.set(key, id); verts.push(x, y, z); }
+        ids[k] = id;
+      }
+      if (ids[0] !== ids[1] && ids[1] !== ids[2] && ids[2] !== ids[0]) tris.push(...ids);
+    }
+    return { verts, tris };
+  }
+  // makes neighbouring triangles agree on inside and outside, drops doubles and closes open rims
+  function mend({ verts, tris }) {
+    const seen = new Set(), T = [];
+    for (let i = 0; i < tris.length; i += 3) { const t = [tris[i], tris[i + 1], tris[i + 2]], k = [...t].sort((a, b) => a - b).join(); if (!seen.has(k)) { seen.add(k); T.push(t); } }
+    const edges = new Map(), ek = (a, b) => a < b ? a + ',' + b : b + ',' + a;
+    T.forEach((t, i) => { for (let e = 0; e < 3; e++) { const k = ek(t[e], t[(e + 1) % 3]); (edges.get(k) || edges.set(k, []).get(k)).push(i); } });
+    const has = (t, a, b) => (t[0] === a && t[1] === b) || (t[1] === a && t[2] === b) || (t[2] === a && t[0] === b);
+    const done = new Uint8Array(T.length);
+    for (let s = 0; s < T.length; s++) if (!done[s]) {
+      done[s] = 1; const q = [s];
+      while (q.length) { const i = q.pop(), t = T[i]; for (let e = 0; e < 3; e++) { const a = t[e], b = t[(e + 1) % 3], n = edges.get(ek(a, b)); if (n.length !== 2) continue; const j = n[0] === i ? n[1] : n[0]; if (done[j]) continue; if (has(T[j], a, b)) T[j].reverse(); done[j] = 1; q.push(j); } }
+    }
+    const next = new Map(), out = T.flat(), V = Array.from(verts);
+    for (const t of T) for (let e = 0; e < 3; e++) { const a = t[e], b = t[(e + 1) % 3]; if (edges.get(ek(a, b)).length === 1) (next.get(b) || next.set(b, []).get(b)).push(a); }
+    let holes = 0;
+    for (const start of [...next.keys()]) while (next.get(start)?.length) {
+      const loop = [start]; let at = next.get(start).pop();
+      while (at !== start && loop.length < 1e5) { loop.push(at); const n = next.get(at); if (!n || !n.length) break; at = n.pop(); }
+      if (at !== start || loop.length < 3) continue;
+      holes++;
+      if (loop.length === 3) { out.push(...loop); continue; }
+      const c = V.length / 3, m = [0, 0, 0];
+      for (const i of loop) for (let k = 0; k < 3; k++) m[k] += V[i * 3 + k] / loop.length;
+      V.push(...m);
+      loop.forEach((a, i) => out.push(a, loop[(i + 1) % loop.length], c));
+    }
+    return { verts: V, tris: out, holes };
+  }
+  // last resort: rebuilds the shape from a distance field, which closes anything but loses the finest detail
+  function rebuildSolid({ verts: V, tris: T }) {
+    const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+    for (let i = 0; i < V.length; i++) { const k = i % 3; lo[k] = Math.min(lo[k], V[i]); hi[k] = Math.max(hi[k], V[i]); }
+    const h = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 150, o = lo.map(x => x - 3 * h), N = [0, 1, 2].map(k => Math.ceil((hi[k] - lo[k]) / h) + 7);
+    const D = new Float32Array(N[0] * N[1] * N[2]).fill(3 * h), votes = new Uint8Array(D.length), id = (i, j, k) => i + N[0] * (j + N[1] * k);
+    for (let t = 0; t < T.length; t += 3) {   // distance to the surface, close to it
+      const p = [0, 1, 2].map(q => [V[T[t + q] * 3], V[T[t + q] * 3 + 1], V[T[t + q] * 3 + 2]]);
+      const a = [0, 1, 2].map(k => Math.max(0, Math.floor((Math.min(p[0][k], p[1][k], p[2][k]) - o[k]) / h) - 1)), b = [0, 1, 2].map(k => Math.min(N[k] - 1, Math.ceil((Math.max(p[0][k], p[1][k], p[2][k]) - o[k]) / h) + 1));
+      for (let k = a[2]; k <= b[2]; k++) for (let j = a[1]; j <= b[1]; j++) for (let i = a[0]; i <= b[0]; i++) { const d = distTri([o[0] + i * h, o[1] + j * h, o[2] + k * h], ...p), q = id(i, j, k); if (d < D[q]) D[q] = d; }
+    }
+    for (let ax = 0; ax < 3; ax++) {   // inside or outside, by a vote of rays along X, Y and Z
+      const u = (ax + 1) % 3, v = (ax + 2) % 3, R = new Float32Array(V.length);
+      for (let i = 0; i < V.length; i += 3) { R[i] = V[i + u] - o[u]; R[i + 1] = V[i + v] - o[v]; R[i + 2] = V[i + ax] - o[ax]; }
+      const col = columns(R, T, h, N[u], N[v], -0.4999 * h);
+      for (let b = 0; b < N[v]; b++) for (let a = 0; a < N[u]; a++) { const zs = col.at(a, b).map(c => c.z); for (let i = 0; i + 1 < zs.length; i += 2) for (let k = Math.ceil(zs[i] / h); k <= zs[i + 1] / h; k++) { const q = [0, 0, 0]; q[u] = a; q[v] = b; q[ax] = k; votes[id(...q)]++; } }
+    }
+    const f = (i, j, k) => { const q = id(i, j, k); return votes[q] > 1 ? D[q] : -D[q]; };
+    const sdf = p => { const g = [0, 1, 2].map(k => Math.min(N[k] - 1.001, Math.max(0, (p[k] - o[k]) / h))), i = g.map(Math.floor), r = g.map((x, k) => x - i[k]); let s = 0;
+      for (let c = 0; c < 8; c++) { const x = c & 1, y = c >> 1 & 1, z = c >> 2; s += (x ? r[0] : 1 - r[0]) * (y ? r[1] : 1 - r[1]) * (z ? r[2] : 1 - r[2]) * f(i[0] + x, i[1] + y, i[2] + z); } return s; };
+    return Manifold.levelSet(sdf, { min: o, max: o.map((x, k) => x + (N[k] - 1) * h) }, h);
+  }
+  function toSolid(pos) {
+    let raw = weld(pos), m, fix = 'none';
+    try { m = solidOf(raw.verts, raw.tris); }
+    catch (e) {
+      try { const r = mend(raw); m = solidOf(r.verts, r.tris); fix = 'mended'; if (Math.abs(m.volume()) < 1e-6) { m.delete(); throw new Error('flat'); } }
+      catch (e2) { m = rebuildSolid(raw); fix = 'rebuilt'; if (m.isEmpty()) throw new Error('That model has no volume, so it cannot be printed.'); }
+    }
+    // shells: join the ones that overlap, and keep inner ones as cavities
+    const parts = m.decompose(), pos_ = [], neg = [];
+    for (const p of parts) if (p.volume() >= 0) pos_.push(p); else { const { verts, tris } = meshOf(p); for (let i = 0; i < tris.length; i += 3) { const t = tris[i]; tris[i] = tris[i + 1]; tris[i + 1] = t; } neg.push(solidOf(verts, tris)); p.delete(); }
+    let body = pos_.length ? Manifold.union(pos_) : null;
+    const loose = [];
+    for (const n of neg) { const inside = body && (() => { const x = body.intersect(n), v = x.volume(); x.delete(); return v > 0.9 * n.volume(); })(); if (inside) body = body.subtract(n); else loose.push(n); }
+    if (loose.length) { body = Manifold.union(body ? [body, ...loose] : loose); if (fix === 'none') fix = 'mended'; }
+    return { solid: body, fix, shells: parts.length };
+  }
+
+  /* ---------- the shape seen along one direction ---------- */
+  // surface crossings above each cell of a grid; at(i, j) lists them from low to high
+  function columns(R, T, c, nx, ny, shift = 0) {
+    const head = new Int32Array(nx * ny).fill(-1), z = [], tri = [], link = [];
+    for (let t = 0; t < T.length; t += 3) {
+      const a = T[t] * 3, b = T[t + 1] * 3, d = T[t + 2] * 3, ax = R[a], ay = R[a + 1], bx = R[b], by = R[b + 1], dx = R[d], dy = R[d + 1];
+      const det = (bx - ax) * (dy - ay) - (dx - ax) * (by - ay);
+      if (Math.abs(det) < 1e-12) continue;
+      const off = shift + c / 2;
+      const i0 = Math.max(0, Math.ceil((Math.min(ax, bx, dx) - off) / c)), i1 = Math.min(nx - 1, Math.floor((Math.max(ax, bx, dx) - off) / c));
+      const j0 = Math.max(0, Math.ceil((Math.min(ay, by, dy) - off) / c)), j1 = Math.min(ny - 1, Math.floor((Math.max(ay, by, dy) - off) / c));
+      for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+        const px = off + i * c - ax, py = off + j * c - ay, u = (px * (dy - ay) - (dx - ax) * py) / det, v = ((bx - ax) * py - px * (by - ay)) / det;
+        if (u < 0 || v < 0 || u + v > 1) continue;
+        const k = i + nx * j; z.push(R[a + 2] + u * (R[b + 2] - R[a + 2]) + v * (R[d + 2] - R[a + 2])); tri.push(det > 0 ? t : ~t); link.push(head[k]); head[k] = z.length - 1;
+      }
+    }
+    return { at(i, j) { const o = []; for (let e = head[i + nx * j]; e >= 0; e = link[e]) o.push({ z: z[e], t: tri[e] }); return o.length > 1 ? o.sort((p, q) => p.z - q.z) : o; } };
+  }
+  // triangles with their normals and areas, a point cloud for the outline, and the flat faces
+  function shape(man) {
+    const { verts: V, tris: T } = meshOf(man), n = T.length / 3, N = new Float32Array(n * 3), A = new Float32Array(n), flats = new Map();
+    let surface = 0;
+    const lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+    for (let i = 0; i < V.length; i++) { const k = i % 3; if (V[i] < lo[k]) lo[k] = V[i]; if (V[i] > hi[k]) hi[k] = V[i]; }
+    const diag = Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+    for (let i = 0; i < n; i++) {
+      const a = T[i * 3] * 3, b = T[i * 3 + 1] * 3, c = T[i * 3 + 2] * 3;
+      const w = cross([V[b] - V[a], V[b + 1] - V[a + 1], V[b + 2] - V[a + 2]], [V[c] - V[a], V[c + 1] - V[a + 1], V[c + 2] - V[a + 2]]), L = Math.hypot(...w);
+      if (L < 1e-12) continue;
+      const m = mul(w, 1 / L); N.set(m, i * 3); A[i] = L / 2; surface += L / 2;
+      const d = dot(m, [V[a], V[a + 1], V[a + 2]]), k = m.map(x => Math.round(x * 25)).join() + ',' + Math.round(d / (diag * 0.004)), f = flats.get(k);
+      if (f) { f.area += L / 2; if (L / 2 > f.big) { f.big = L / 2; f.n = m; f.d = d; } } else flats.set(k, { area: L / 2, big: L / 2, n: m, d });
+    }
+    return { V, T, N, A, n, lo, hi, diag, surface, volume: man.volume(), flats: [...flats.values()].filter(f => f.area > surface * 0.004).sort((a, b) => b.area - a.area).slice(0, 24) };
+  }
+  function simple(man) {   // a light copy for planning
+    const b = man.boundingBox(), d = Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]), same = q => Math.abs(q.volume() / man.volume() - 1) < 0.02;
+    let m = man;
+    if (man.numTri() > 20000) {   // heavy models: a fast first pass
+      const { verts, tris } = meshOf(man), idx = Reducer.simplify(Uint32Array.from(tris), Float32Array.from(verts), 3, 45000, 0.004, [])[0], map = new Map(), v = [];
+      const t = Array.from(idx, i => { let k = map.get(i); if (k === undefined) { k = v.length / 3; map.set(i, k); v.push(verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]); } return k; });
+      try { const q = solidOf(v, t); if (same(q)) m = q; else q.delete(); } catch (e) {}
+    }
+    for (let tol = d * 2e-4; m.numTri() > 4000 && tol < d * 0.006; tol *= 2) { const s = m.simplify(tol); if (s.isEmpty() || !same(s)) { s.delete(); break; } if (m !== man) m.delete(); m = s; }
+    return m;
+  }
+
+  /* ---------- how well does a shape print with this side down? ---------- */
+  function hull2(P) {   // convex outline of a flat x, y list
+    const p = []; for (let i = 0; i < P.length; i += 2) p.push([P[i], P[i + 1]]);
+    p.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const turn = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]), half = q => { const h = []; for (const x of q) { while (h.length > 1 && turn(h[h.length - 2], h[h.length - 1], x) <= 0) h.pop(); h.push(x); } h.pop(); return h; };
+    return p.length < 3 ? p : [...half(p), ...half(p.reverse())];
+  }
+  function footprint(sh, u, v) {   // turn around the vertical so the outline takes the smallest box that fits the bed
+    const P = new Float32Array(sh.V.length / 3 * 2);
+    for (let i = 0, j = 0; i < sh.V.length; i += 3) { const p = [sh.V[i], sh.V[i + 1], sh.V[i + 2]]; P[j++] = dot(p, u); P[j++] = dot(p, v); }
+    const H = hull2(P), W = S.bw - 2 * MARGIN, D = S.bd - 2 * MARGIN, tries = [0, Math.PI / 12, Math.PI / 6, Math.PI / 4, Math.PI / 3, Math.PI * 5 / 12];
+    for (let i = 0; i < H.length; i++) { const a = H[i], b = H[(i + 1) % H.length]; if (Math.hypot(b[0] - a[0], b[1] - a[1]) > sh.diag * 0.03) tries.push(-Math.atan2(b[1] - a[1], b[0] - a[0])); }
+    let best = null;
+    for (const t of tries) for (const q of [0, Math.PI / 2]) {
+      const c = Math.cos(t + q), s = Math.sin(t + q); let x0 = 1e30, x1 = -1e30, y0 = 1e30, y1 = -1e30;
+      for (const [x, y] of H) { const X = c * x - s * y, Y = s * x + c * y; if (X < x0) x0 = X; if (X > x1) x1 = X; if (Y < y0) y0 = Y; if (Y > y1) y1 = Y; }
+      const w = x1 - x0, d = y1 - y0, fits = w <= W + 0.01 && d <= D + 0.01, score = w * d + (fits ? 0 : 1e9) + (w < d ? 1e-3 : 0);
+      if (!best || score < best.score - 1e-6) best = { score, fits, w, d, ang: t + q, x0, y0 };
+    }
+    return best;
+  }
+  const lim = () => -Math.sin(Math.min(89.5, S.overhang + 0.5) * Math.PI / 180);
+  function quick(sh, down) {   // fast estimate: every overhang held up from the bed
+    const w = mul(down, -1), { V, T, N, A } = sh; let z0 = 1e30, z1 = -1e30, sup = 0, touch = 0, contact = 0; const L = lim();
+    const Z = new Float32Array(V.length / 3);
+    for (let i = 0, j = 0; i < V.length; i += 3, j++) { const z = V[i] * w[0] + V[i + 1] * w[1] + V[i + 2] * w[2]; Z[j] = z; if (z < z0) z0 = z; if (z > z1) z1 = z; }
+    for (let i = 0; i < sh.n; i++) { const n = N[i * 3] * w[0] + N[i * 3 + 1] * w[1] + N[i * 3 + 2] * w[2]; if (n > L) continue; const a = Z[T[i * 3]] - z0, b = Z[T[i * 3 + 1]] - z0, c = Z[T[i * 3 + 2]] - z0; if (Math.max(a, b, c) < 0.3) { contact += A[i]; continue; } sup += -n * A[i] * (a + b + c) / 3; touch += A[i]; }
+    return { down, w, height: z1 - z0, z0, sup, touch, contact };
+  }
+  function exact(sh, q, cells = 56) {   // supports measured column by column, standing on the bed or on the part itself
+    if (q.sup < 1) { q.exact = true; return q; }
+    const [u, v] = frame(q.w), { V, T, N } = sh, R = new Float32Array(V.length), L = lim(); let x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
+    for (let i = 0; i < V.length; i += 3) { const p = [V[i], V[i + 1], V[i + 2]], x = dot(p, u), y = dot(p, v); R[i] = x; R[i + 1] = y; R[i + 2] = dot(p, q.w) - q.z0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    for (let i = 0; i < R.length; i += 3) { R[i] -= x0; R[i + 1] -= y0; }
+    const c = Math.max(0.5, Math.max(x1 - x0, y1 - y0) / cells), nx = Math.ceil((x1 - x0) / c), ny = Math.ceil((y1 - y0) / c), col = columns(R, T, c, nx, ny);
+    let sup = 0, touch = 0;
+    for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { let floor = 0; for (const e of col.at(i, j)) { if (e.t >= 0) floor = e.z; else { const t = ~e.t; if (e.z - floor > 0.3 && dot([N[t], N[t + 1], N[t + 2]], q.w) < L) { sup += e.z - floor; touch++; } } } }
+    q.sup = sup * c * c; q.touch = touch * c * c; q.exact = true;
+    return q;
+  }
+  function cost(sh, q) {
+    const need = Math.max(30, 0.12 * Math.abs(sh.volume) ** (2 / 3)), firm = Math.min(1, q.contact / need), slim = Math.min(1, Math.max(0, q.height / Math.sqrt(q.contact + 1) - 6) / 12);
+    return q.sup + 1.5 * q.touch + sh.volume * (0.2 * (1 - firm) + 0.08 * slim * firm + 0.01 * q.height / sh.diag);
+  }
+  const FAN = Array.from({ length: 60 }, (_, i) => { const z = 1 - (2 * i + 1) / 60, r = Math.sqrt(1 - z * z), a = i * 2.399963; return [r * Math.cos(a), r * Math.sin(a), z]; });
+  const AXES = [[0, 0, -1], [0, 0, 1], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]];
+  // the best side to put down. hints are directions to try first; deep looks at many more
+  function turnBest(sh, hints = [], deep = false) {
+    const dirs = [];
+    const push = d => { if (!dirs.some(e => dot(e, d) > 0.9995)) dirs.push(d); };
+    hints.forEach(push); sh.flats.slice(0, deep ? 24 : 6).forEach(f => push(f.n)); AXES.forEach(push); if (deep) FAN.forEach(push);
+    const small = sh.diag <= Math.min(S.bw, S.bd) - 2 * MARGIN && sh.diag <= S.bh, huge = 50 * total;
+    const look = (d, ex) => { const q = quick(sh, d); if (ex) exact(sh, q, deep ? 110 : 56); q.cost = cost(sh, q); q.fits = true;
+      if (!small) { const [u, v] = frame(q.w); q.fits = q.height <= S.bh + 0.01 && footprint(sh, u, v).fits; if (!q.fits) q.cost += huge; } return q; };
+    const rank = dirs.map(d => look(d, false)).sort((a, b) => a.cost - b.cost), top = rank.slice(0, deep ? 14 : 3);
+    let best = top.map(q => look(q.down, true)).sort((a, b) => a.cost - b.cost)[0];
+    if (deep && best.sup > 1) for (const step of [0.2, 0.07]) {   // small tilts around the best one
+      const [u, v] = frame(best.down), c = best.down;
+      for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4, q = look(unit(add(c, add(mul(u, step * Math.cos(a)), mul(v, step * Math.sin(a))))), true); if (q.cost < best.cost * 0.97) best = q; }
+    }
+    return best;
+  }
+  function boxes(sh) {   // at least how many bed-sized pieces does this need?
+    const d = [0, 1, 2].map(k => sh.hi[k] - sh.lo[k]), W = S.bw - 2 * MARGIN, D = S.bd - 2 * MARGIN, H = S.bh; let n = 1e9;
+    for (const [a, b, c] of [[0, 1, 2], [1, 0, 2], [0, 2, 1], [2, 0, 1], [1, 2, 0], [2, 1, 0]]) n = Math.min(n, Math.ceil(d[a] / W - 1e-6) * Math.ceil(d[b] / D - 1e-6) * Math.ceil(d[c] / H - 1e-6));
+    return Math.max(2, n);
+  }
+
+  /* ---------- pieces and cuts ---------- */
+  // a node is one piece. Its children hold the plane that made them, so any cut can be joined back
+  function node(man, parent = null, cut = null, side = 0) { const n = { id: nextId++, man, parent, cut, side, lo: null, sh: null }; made.push(n); return n; }
+  const light = n => { n.lo ||= simple(n.man); n.sh ||= shape(n.lo); return n; };
+  function parts(man, dust) { const all = man.decompose(), keep = []; for (const p of all) if (p.volume() > dust) keep.push(p); else p.delete(); man.delete(); return keep; }
+  function split(n, w, d) {
+    const [a, b] = n.man.splitByPlane(w, d), dust = Math.max(0.5, n.man.volume() * 1e-5), A = parts(a, dust), B = parts(b, dust);
+    if (!A.length || !B.length) { [...A, ...B].forEach(x => x.delete()); return null; }
+    const cut = { n: w, d };
+    return [...A.map(m => node(m, n, cut, 1)), ...B.map(m => node(m, n, cut, -1))];
+  }
+  function commit(next) { past.push(state); if (past.length > 100) past.shift(); future = []; state = next; }
+  const pick = ids => state.leaves.filter(n => !ids || !ids.length || ids.includes(n.id));
+  function cut({ ids, n, d }) {
+    const w = unit(n), out = []; let hit = 0;
+    const chosen = new Set(pick(ids));
+    for (const l of state.leaves) { const c = chosen.has(l) && split(l, w, d); if (c) { out.push(...c); hit++; } else out.push(l); }
+    if (!hit) throw new Error('That cut misses the model.');
+    commit({ leaves: out, over: state.over });
+  }
+  const under = (n, p) => { for (let q = n; q; q = q.parent) if (q === p) return true; return false; };
+  function join(id) {
+    const n = state.leaves.find(l => l.id === id); if (!n || !n.parent) throw new Error('This piece has no cut to undo.');
+    const at = state.leaves.findIndex(l => under(l, n.parent)), rest = state.leaves.filter(l => !under(l, n.parent));
+    rest.splice(at, 0, n.parent); commit({ leaves: rest, over: state.over });
+  }
+
+  /* ---------- automatic cutting ---------- */
+  function measure(sh, hints) {
+    const q = turnBest(sh, hints); let c = q.fits ? q.cost : q.cost - 50 * total;
+    return { q, cost: c + (q.fits ? 0 : (boxes(sh) - 1) * 50 * total), fits: q.fits };
+  }
+  function tryCut(n, w, d) {   // what would the pieces cost after this cut?
+    const sh = n.sh, [a, b] = n.lo.splitByPlane(w, d), dust = Math.max(0.5, sh.volume * 1e-5), all = [...parts(a, dust).map(m => [m, w]), ...parts(b, dust).map(m => [m, mul(w, -1)])];
+    let c = 0, area = -sh.surface, tiny = 0, ok = all.length > 1, k = 0; const least = Math.min(...all.map(x => x[0].volume()));
+    for (const [m, s] of all) {
+      if (ok) {
+        const p = shape(m), t = Math.abs(w[0]) * (p.hi[0] - p.lo[0]) + Math.abs(w[1]) * (p.hi[1] - p.lo[1]) + Math.abs(w[2]) * (p.hi[2] - p.lo[2]);
+        area += p.surface; if (p.volume < total * 0.002) tiny++;
+        if (t < 3) ok = false;
+        const v = measure(p, [mul(s, -1)]); c += v.cost; k++;
+      }
+      m.delete();
+    }
+    return ok ? { cost: c + 0.8 * Math.max(0, area) / 2 + tiny * 0.05 * total + 0.08 * total * Math.max(0, 1 - least / (0.12 * sh.volume)) * (all.length === 2 ? 1 : 0.5) + 0.01 * total * (1 - 2 * least / sh.volume), n: k, w, d } : null;
+  }
+  function principal(sh) {   // the shape's own long, middle and short directions
+    const m = [0, 0, 0], C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; let W = 0;
+    const mid = i => { const a = sh.T[i * 3] * 3, b = sh.T[i * 3 + 1] * 3, c = sh.T[i * 3 + 2] * 3; return [0, 1, 2].map(k => (sh.V[a + k] + sh.V[b + k] + sh.V[c + k]) / 3); };
+    for (let i = 0; i < sh.n; i++) { const p = mid(i); for (let k = 0; k < 3; k++) m[k] += p[k] * sh.A[i]; W += sh.A[i]; }
+    for (let k = 0; k < 3; k++) m[k] /= W;
+    for (let i = 0; i < sh.n; i++) { const p = mid(i); for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) C[a][b] += (p[a] - m[a]) * (p[b] - m[b]) * sh.A[i]; }
+    let v = [1, 0.3, 0.2]; const by = (q, r) => { for (let i = 0; i < 40; i++) { q = [dot(C[0], q), dot(C[1], q), dot(C[2], q)]; if (r) q = add(q, mul(r, -dot(q, r))); q = unit(q); } return q; };
+    const a = by(v), b = by(cross(a, [0.3, 0.8, 0.5]), a); return [a, b, cross(a, b)];
+  }
+  const tick = () => new Promise(r => setTimeout(r));
+  async function bestCut(n, onStep) {
+    const sh = light(n).sh, base = measure(sh, []), list = [], AX = [[0, 0, 1], [1, 0, 0], [0, 1, 0]];
+    const range = w => { let a = 1e30, b = -1e30; for (let i = 0; i < sh.V.length; i += 3) { const d = sh.V[i] * w[0] + sh.V[i + 1] * w[1] + sh.V[i + 2] * w[2]; if (d < a) a = d; if (d > b) b = d; } return [a, b]; };
+    const sweep = (w, k) => { const [a, b] = range(w); for (let i = 1; i < k; i++) list.push({ w, d: a + (b - a) * i / k, step: (b - a) / k }); };
+    for (const w of AX) sweep(w, 16);
+    for (const w of principal(sh)) if (!AX.some(a => Math.abs(dot(a, w)) > 0.985)) sweep(w, 10);
+    for (const w of [[1, 0, 1], [1, 0, -1], [0, 1, 1], [0, 1, -1], [1, 1, 0], [1, -1, 0]]) sweep(unit(w), 7);
+    for (const f of sh.flats) if (f.area > sh.surface * 0.01) { const [a, b] = range(f.n); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.n, d: f.d, step: 0 }); }
+    if (!base.fits) for (const w of AX) { const [a, b] = range(w), L = b - a; for (const s of [S.bw, S.bd].map(x => x - 2 * MARGIN).concat(S.bh)) if (L > s) list.push({ w, d: a + s - 0.5, step: 0 }, { w, d: b - s + 0.5, step: 0 }); }
+    let best = null;
+    const see = c => { const r = tryCut(n, c.w, c.d); if (r) { r.gain = base.cost - r.cost; r.step = c.step; r.score = r.gain - (r.n - 1) * Math.min(0.05, PER_PIECE[S.goal]) * total; if (!best || r.score > best.score) best = r; } };
+    for (let i = 0; i < list.length; i++) { see(list[i]); if (i % 12 === 11) { onStep(i / list.length); await tick(); if (cancelled) return { base, best }; } }
+    if (best && best.step) for (const s of [0.5, 0.25]) { const c = best; for (const q of [-s, s]) see({ w: c.w, d: c.d + q * c.step, step: c.step }); }
+    return { base, best };
+  }
+  async function auto({ ids }, progress) {
+    cancelled = false;
+    let leaves = [...state.leaves]; const todo = new Set(pick(ids)), start = leaves.length; let cuts = 0, capped = false;
+    while (todo.size && !cancelled) {
+      let n = null, worst = -1;
+      for (const l of todo) { const m = l.m ||= measure(light(l).sh, l.cut ? [mul(l.cut.n, -l.side)] : []); if (m.fits && (S.goal === 'fit' || m.cost < PER_PIECE[S.goal] * total)) { todo.delete(l); continue; } if (m.cost > worst) { worst = m.cost; n = l; } }
+      if (!n) break;
+      if (leaves.length >= S.max) { capped = [...todo].some(l => !l.m.fits); break; }
+      const r = await bestCut(n, f => progress(`cut ${cuts + 1}: trying planes ${Math.round(f * 100)}%`));
+      if (cancelled) break;
+      todo.delete(n);
+      if (!r.best || (r.base.fits && r.best.gain < (r.best.n - 1) * PER_PIECE[S.goal] * total) || leaves.length + r.best.n - 1 > S.max + (r.base.fits ? 0 : 2)) continue;
+      const kids = split(n, r.best.w, r.best.d); if (!kids) continue;
+      leaves.splice(leaves.indexOf(n), 1, ...kids); kids.forEach(k => todo.add(k)); cuts++;
+    }
+    if (cuts) commit({ leaves, over: state.over });
+    return { cuts, made: leaves.length - start, capped, stopped: cancelled };
+  }
+
+  /* ---------- joints ---------- */
+  function joints(leaves) {
+    const out = [], miss = { n: 0 }; if (S.joint === 'none') return { list: out, miss: 0 };
+    const wire = S.joint === 'filament', D = wire ? 1.75 : S.pinD, L = wire ? 16 : S.pinL, play = wire ? Math.max(0.1, S.play) : S.play, wall = wire ? 0.8 : 1.2;
+    const chain = n => { const c = []; for (let q = n; q; q = q.parent) c.push(q); return c; };
+    const holes = new Map(leaves.map(l => [l, []]));
+    for (let i = 0; i < leaves.length; i++) for (let j = i + 1; j < leaves.length; j++) {
+      const a = leaves[i], b = leaves[j], ca = chain(a), cb = chain(b), top = ca.find(q => cb.includes(q)); if (!top) continue;
+      const ka = ca[ca.indexOf(top) - 1], kb = cb[cb.indexOf(top) - 1]; if (ka.side === kb.side || ka.cut !== kb.cut) continue;
+      const { n: w, d } = ka.cut, P = ka.side > 0 ? a : b, Q = ka.side > 0 ? b : a;   // P lies on the side the plane points to
+      light(P); light(Q);
+      if ([0, 1, 2].some(k => P.sh.lo[k] > Q.sh.hi[k] + 0.1 || Q.sh.lo[k] > P.sh.hi[k] + 0.1)) continue;
+      const [u, v] = frame(w), m = [u[0], v[0], w[0], 0, u[1], v[1], w[1], 0, u[2], v[2], w[2], 0, 0, 0, 0, 1];
+      const face = (n, z) => { const t = n.man.transform(m), s = t.slice(z); t.delete(); return s; };
+      const s1 = face(P, d + 0.03), s2 = face(Q, d - 0.03), touch = s1.intersect(s2); s1.delete(); s2.delete();
+      const isles = touch.isEmpty() ? [] : touch.decompose(); touch.delete();
+      for (const isle of isles) {
+        const area = isle.area(); if (area < 3) { isle.delete(); continue; }
+        let put = [];
+        for (const k of wire ? [1] : [1, 0.7, 0.5]) {
+          const dia = D * k, r = dia / 2 + play, half = L / 2 * (wire ? 1 : Math.max(k, 0.6)); if (dia < 1.5) break;
+          const inset = isle.offset(-(r + wall)), polys = inset.isEmpty() ? [] : inset.toPolygons(), bb = polys.length && inset.bounds(), A = polys.length ? inset.area() : 0; inset.delete();
+          if (A <= 0) continue;
+          const g = Math.max(0.4, Math.sqrt(A / 70)), pts = [], c = [0, 0], inside = (x, y) => { let q = false; for (const p of polys) for (let e = 0, f = p.length - 1; e < p.length; f = e++) if ((p[e][1] > y) !== (p[f][1] > y) && x < (p[f][0] - p[e][0]) * (y - p[e][1]) / (p[f][1] - p[e][1]) + p[e][0]) q = !q; return q; };
+          const nx = Math.ceil((bb.max[0] - bb.min[0]) / g), ny = Math.ceil((bb.max[1] - bb.min[1]) / g);
+          for (let y = 0; y <= ny; y++) for (let x = 0; x <= nx; x++) { const p = [(bb.min[0] + bb.max[0]) / 2 + (x - nx / 2) * g, (bb.min[1] + bb.max[1]) / 2 + (y - ny / 2) * g]; if (inside(...p)) { pts.push(p); c[0] += p[0]; c[1] += p[1]; } }
+          if (!pts.length) { const q = polys[0]; pts.push([q.reduce((s, p) => s + p[0], 0) / q.length, q.reduce((s, p) => s + p[1], 0) / q.length]); c[0] = pts[0][0]; c[1] = pts[0][1]; if (!inside(...pts[0])) continue; }
+          c[0] /= pts.length; c[1] /= pts.length;
+          const want = area < (dia * 2.4) ** 2 ? 1 : area < 5000 ? 2 : area < 14000 ? 3 : 4;
+          const solid = (n, s, p, dep) => { const q = []; for (const z of [0.3, 0.6, 1]) for (let e = 0; e < 8; e++) { const t = e * Math.PI / 4, R = r + wall * 0.8; q.push(add(add(mul(u, p[0] + R * Math.cos(t)), mul(v, p[1] + R * Math.sin(t))), mul(w, d + s * (dep * z + (z === 1 ? wall : 0))))); } return n.lo.windingNumber(q).every(x => x > 0); };
+          const clear = (p, dep) => { const mid = add(add(mul(u, p[0]), mul(v, p[1])), mul(w, d)), me = [-1, -0.5, 0, 0.5, 1].map(t => add(mid, mul(w, t * dep))); return [P, Q].every(n => holes.get(n).every(h => h.cut === ka.cut || me.every(x => [-1, -0.5, 0, 0.5, 1].every(t => { const y = add(h.at, mul(h.w, t * h.dep)); return Math.hypot(x[0] - y[0], x[1] - y[1], x[2] - y[2]) > r + h.r + 1.5; })))); };
+          let tries = 0; const gap = q => Math.min(...put.map(o => Math.hypot(o.p[0] - q[0], o.p[1] - q[1])));
+          let pool = [...pts];
+          while (put.length < want && pool.length && tries++ < 80) {
+            let bi = 0, bs = -1; pool.forEach((q, e) => { const s = want === 1 ? 1e9 - Math.hypot(q[0] - c[0], q[1] - c[1]) : put.length ? gap(q) : Math.hypot(q[0] - c[0], q[1] - c[1]); if (s > bs) { bs = s; bi = e; } });
+            const p = pool.splice(bi, 1)[0]; if (put.length && bs < 2 * r + 2) break;
+            const dep = [1, 0.75, 0.5].map(q => half * q).find(q => q >= 2.5 && solid(P, 1, p, q + 0.4) && solid(Q, -1, p, q + 0.4) && clear(p, q + 0.4));
+            if (dep) put.push({ p, dep, r, dia });
+          }
+          if (put.length) break;
+        }
+        isle.delete();
+        if (!put.length) miss.n++;
+        for (const o of put) { const at = add(add(mul(u, o.p[0]), mul(v, o.p[1])), mul(w, d)), h = { at, w, dep: o.dep + 0.4, r: o.r, cut: ka.cut }; holes.get(P).push(h); holes.get(Q).push(h); out.push({ at, w, len: Math.floor(o.dep * 20) / 10, dia: o.dia, a: P.id, b: Q.id }); }
+      }
+    }
+    return { list: out, miss: miss.n, holes };
+  }
+  function pinMesh(dia, len) {   // eight-sided, so it prints lying on a flat; the ends are chamfered
+    const r = dia / 2, c = Math.min(0.8, r * 0.35), pts = [], f = Math.cos(Math.PI / 8);
+    for (const [x, R] of [[0, r - c], [c, r], [len - c, r], [len, r - c]]) for (let k = 0; k < 8; k++) { const a = (k + 0.5) * Math.PI / 4; pts.push([x, R * Math.cos(a), R * Math.sin(a) + r * f]); }
+    const h = Manifold.hull(pts), m = meshOf(h), out = { verts: Float32Array.from(m.verts), tris: Uint32Array.from(m.tris) }; h.delete(); return out;
+  }
+
+  /* ---------- turning and packing ---------- */
+  function place(n) {   // the piece's best turn, remembered until something that matters changes
+    const over = state.over[n.id], key = [n.id, S.bw, S.bd, S.bh, S.overhang, over ? over.join() : ''].join('|');
+    if (cache.has(key)) return cache.get(key);
+    const sh = light(n).sh, down = over || null, hints = []; for (let q = n; q && q.cut; q = q.parent) hints.push(mul(q.cut.n, -q.side));
+    let q;
+    if (down) { q = exact(sh, quick(sh, down), 110); } else q = turnBest(sh, hints, true);
+    const [u, v] = frame(q.w), f = footprint(sh, u, v), c = Math.cos(f.ang), s = Math.sin(f.ang), U = add(mul(u, c), mul(v, -s)), Vv = add(mul(u, s), mul(v, c));
+    const { verts } = meshOf(n.man), lo = [1e30, 1e30, 1e30], hi = [-1e30, -1e30, -1e30];
+    for (let i = 0; i < verts.length; i += 3) { const p = [verts[i], verts[i + 1], verts[i + 2]], z = [dot(p, U), dot(p, Vv), dot(p, q.w)]; for (let k = 0; k < 3; k++) { if (z[k] < lo[k]) lo[k] = z[k]; if (z[k] > hi[k]) hi[k] = z[k]; } }
+    const dims = [0, 1, 2].map(k => hi[k] - lo[k]);
+    const r = { down: q.down, U, V: Vv, W: q.w, lo, dims, sup: q.sup, contact: q.contact, fits: dims[2] <= S.bh + 0.05 && dims[0] <= S.bw - 2 * MARGIN + 0.05 && dims[1] <= S.bd - 2 * MARGIN + 0.05, manual: !!over };
+    cache.set(key, r); return r;
+  }
+  function pack(items) {   // free-rectangle packing, biggest first, a new plate when nothing fits
+    const W = S.bw - 2 * MARGIN + GAP, D = S.bd - 2 * MARGIN + GAP, plates = [];
+    const drop = (pl, x, y, w, d) => { const next = []; for (const f of pl.free) { if (x >= f.x + f.w - 1e-6 || x + w <= f.x + 1e-6 || y >= f.y + f.d - 1e-6 || y + d <= f.y + 1e-6) { next.push(f); continue; }
+      if (x > f.x) next.push({ x: f.x, y: f.y, w: x - f.x, d: f.d }); if (x + w < f.x + f.w) next.push({ x: x + w, y: f.y, w: f.x + f.w - x - w, d: f.d }); if (y > f.y) next.push({ x: f.x, y: f.y, w: f.w, d: y - f.y }); if (y + d < f.y + f.d) next.push({ x: f.x, y: y + d, w: f.w, d: f.y + f.d - y - d }); }
+      pl.free = next.filter((a, i) => !next.some((b, j) => i !== j && a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.d <= b.y + b.d && (j < i || a.w * a.d < b.w * b.d))); };
+    for (const it of [...items].sort((a, b) => (a.pin ? 1 : 0) - (b.pin ? 1 : 0) || b.w * b.d - a.w * a.d)) {
+      if (!it.fits) { plates.push({ free: [], items: [{ ...it, x: S.bw / 2 - it.w / 2, y: S.bd / 2 - it.d / 2, turned: false }] }); continue; }
+      let spot = null;
+      const find = pl => { for (const f of pl.free) for (const t of [false, true]) { const w = (t ? it.d : it.w) + GAP, d = (t ? it.w : it.d) + GAP; if (w <= f.w + 0.06 && d <= f.d + 0.06) { const s = (f.y + d) * 1e4 + f.x + w; if (!spot || (spot.pl === pl && s < spot.s)) spot = { pl, x: f.x, y: f.y, w, d, t, s }; } } };
+      for (const pl of plates) { if (!spot) find(pl); }
+      if (!spot) { const pl = { free: [{ x: 0, y: 0, w: W, d: D }], items: [] }; plates.push(pl); find(pl); }
+      drop(spot.pl, spot.x, spot.y, spot.w, spot.d); spot.pl.items.push({ ...it, x: spot.x + MARGIN, y: spot.y + MARGIN, turned: spot.t });
+    }
+    for (const pl of plates) { if (!pl.free.length && pl.items.length === 1 && !pl.items[0].fits) continue;   // centre what is on the plate
+      let x0 = 1e9, y0 = 1e9, x1 = 0, y1 = 0; for (const i of pl.items) { const w = i.turned ? i.d : i.w, d = i.turned ? i.w : i.d; x0 = Math.min(x0, i.x); y0 = Math.min(y0, i.y); x1 = Math.max(x1, i.x + w); y1 = Math.max(y1, i.y + d); }
+      const dx = (S.bw - x0 - x1) / 2, dy = (S.bd - y0 - y1) / 2; for (const i of pl.items) { i.x += dx; i.y += dy; } }
+    return plates.map(p => p.items);
+  }
+  const matrix = (p, it) => {   // model space to bed space, column-major
+    const X = it.turned ? mul(p.V, -1) : p.U, Y = it.turned ? p.U : p.V, tx = it.turned ? it.x + p.lo[1] + p.dims[1] : it.x - p.lo[0], ty = it.turned ? it.y - p.lo[0] : it.y - p.lo[1];
+    return [X[0], Y[0], p.W[0], 0, X[1], Y[1], p.W[1], 0, X[2], Y[2], p.W[2], 0, tx, ty, -p.lo[2], 1];
+  };
+
+  /* ---------- everything the page needs to draw ---------- */
+  function finish() {
+    const leaves = state.leaves, J = joints(leaves), items = [], size = Math.max(...info.dims);
+    const pieces = leaves.map((n, i) => {
+      const p = place(n), hs = J.holes ? J.holes.get(n) : []; let man = n.man;
+      if (hs.length) {
+        const cyl = hs.map(h => { const s = n.side && h.w, up = J.list && dirInto(n, h); const [u, v] = frame(up), o = add(h.at, mul(up, -0.2)), c = Manifold.cylinder(h.dep + 0.2, h.r, h.r, 32), t = c.transform([...u, 0, ...v, 0, ...up, 0, ...o, 1]); c.delete(); return t; });
+        man = Manifold.difference([n.man, ...cyl]); cyl.forEach(c => c.delete());
+      }
+      const { verts, tris } = meshOf(man), apart = [0, 0, 0]; if (man !== n.man) man.delete();
+      const line = []; for (let q = n; q.cut; q = q.parent) line.unshift(q);
+      line.forEach((q, k) => { for (let a = 0; a < 3; a++) apart[a] += q.cut.n[a] * q.side * size * 0.16 * 0.78 ** k; });
+      items.push({ piece: i, w: p.dims[0], d: p.dims[1], fits: p.fits });
+      return { id: n.id, label: 'P' + (i + 1), verts, tris, apart, dims: p.dims, sup: p.sup, contact: p.contact, fits: p.fits, manual: p.manual, volume: n.man.volume(), canJoin: !!n.parent, down: p.down, holes: hs.length, place: p };
+    });
+    // pins lie in small groups between the parts
+    const kinds = new Map(); if (S.joint === 'pins') for (const j of J.list) { const k = j.dia.toFixed(2) + 'x' + j.len; (kinds.get(k) || kinds.set(k, { dia: j.dia, len: j.len, n: 0 }).get(k)).n++; }
+    const pins = [...kinds.values()];
+    pins.forEach((k, i) => { k.mesh = pinMesh(k.dia, k.len); for (let left = k.n; left > 0; left -= 6) { const n = Math.min(6, left); items.push({ pin: true, kind: i, n, w: k.len, d: n * k.dia + (n - 1) * 3, fits: true }); } });
+    const plates = pack(items).map(list => {
+      const pl = { pieces: [], pins: [] };
+      for (const it of list) if (!it.pin) pl.pieces.push({ piece: it.piece, m: matrix(pieces[it.piece].place, it) });
+        else { const k = pins[it.kind]; for (let q = 0; q < it.n; q++) { const off = k.dia / 2 + q * (k.dia + 3); pl.pins.push({ kind: it.kind, m: it.turned ? [0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, it.x + off, it.y, 0, 1] : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, it.x, it.y + off, 0, 1] }); } }
+      return pl;
+    });
+    plates.forEach((pl, i) => pl.pieces.forEach(p => { pieces[p.piece].plate = i; }));
+    for (const p of pieces) delete p.place;
+    const w = place(root);
+    result = { info, pieces, plates, pins, joints: J.list, missed: J.miss, whole: { sup: w.sup, fits: w.fits }, canUndo: past.length > 0, canRedo: future.length > 0, bed: [S.bw, S.bd, S.bh] };
+    return result;
+  }
+  function dirInto(n, h) { for (let q = n; q && q.cut; q = q.parent) if (q.cut === h.cut) return mul(h.w, q.side); return h.w; }
+
+  /* ---------- loading ---------- */
+  function clear() { for (const n of made) { if (n.lo && n.lo !== n.man) n.lo.delete(); n.man.delete(); } made = []; past = []; future = []; cache = new Map(); state = null; root = null; }
+  let source = null;   // the solid as it came, before up axis and size
+  function loadSolid(solid, meta) { if (source) source.solid.delete(); source = { solid, ...meta }; }
+  function setup({ up = 'z', height = 0 }) {
+    clear();
+    const turned = up === 'y' ? source.solid.rotate([90, 0, 0]) : up === 'x' ? source.solid.rotate([0, -90, 0]) : source.solid.translate([0, 0, 0]);
+    let b = turned.boundingBox(); const own = b.max[2] - b.min[2], k = height > 0 ? height / own : 1;
+    const m = turned.scale(k); turned.delete(); b = m.boundingBox();
+    const man = m.translate([-(b.min[0] + b.max[0]) / 2, -(b.min[1] + b.max[1]) / 2, -b.min[2]]); m.delete();
+    const all = man.decompose(); total = man.volume();
+    root = node(man); light(root);
+    info = { dims: [0, 1, 2].map(i => b.max[i] - b.min[i]), own, volume: total, surface: man.surfaceArea(), tris: man.numTri(), fix: source.fix, shells: source.shells, bodies: all.length };
+    if (all.length > 1) { const kids = []; for (const p of all) if (p.volume() > total * 1e-6) kids.push(node(p, null)); else p.delete(); state = { leaves: kids, over: {} }; }
+    else { all[0].delete(); state = { leaves: [root], over: {} }; }
+  }
+
+  /* ---------- samples ---------- */
+  const SAMPLES = {
+    robot() {
+      const box = (x, y, z, w, d, h, r) => { const s = Manifold.sphere(r, 24), b = []; for (const i of [-1, 1]) for (const j of [-1, 1]) for (const k of [-1, 1]) b.push(s.translate([x + i * (w / 2 - r), y + j * (d / 2 - r), z + k * (h / 2 - r)])); const out = Manifold.hull(b); b.forEach(q => q.delete()); s.delete(); return out; };
+      const rod = (a, b, r) => { const s = Manifold.sphere(r, 24), p = s.translate(a), q = s.translate(b), o = Manifold.hull([p, q]); s.delete(); p.delete(); q.delete(); return o; };
+      const list = [box(0, 0, 105, 80, 54, 86, 10), box(0, -2, 186, 92, 62, 62, 14), rod([0, 0, 145], [0, 0, 160], 13), rod([0, 0, 212], [0, 0, 236], 3.5), Manifold.sphere(9, 32).translate([0, 0, 240])];
+      for (const s of [-1, 1]) list.push(rod([s * 22, 0, 70], [s * 22, 0, 22], 12), box(s * 22, -8, 12, 38, 58, 24, 7), rod([s * 36, 0, 132], [s * 100, 0, 132], 10), Manifold.sphere(19, 40).translate([s * 112, 0, 132]), Manifold.cylinder(8, 11, 11, 40).rotate([90, 0, 0]).translate([s * 21, -29, 192]), Manifold.cylinder(10, 12, 12, 40).rotate([0, 90, 0]).translate([s * 50 - 5, 0, 186]));
+      const body = Manifold.union(list), flat = Manifold.cube([400, 400, 40], true).translate([0, 0, -20]), dial = Manifold.cylinder(6, 14, 14, 48).rotate([90, 0, 0]).translate([0, -24, 112]);
+      return body.subtract(flat).subtract(dial);
+    },
+    table() {
+      const leg = (x, y) => Manifold.cylinder(150, 7, 11, 40).translate([x, y, 0]), l = [];
+      for (const x of [-105, 105]) for (const y of [-60, 60]) l.push(leg(x, y));
+      return Manifold.union([...l, Manifold.cube([260, 170, 16], true).translate([0, 0, 156]), Manifold.cube([210, 8, 24], true).translate([0, 60, 138]), Manifold.cube([210, 8, 24], true).translate([0, -60, 138])]);
+    }
+  };
+
+  /* ---------- the one door in: every request from the page ---------- */
+  async function handle(msg, progress = () => {}) {
+    if (msg.settings) { S = { ...S, ...msg.settings }; result = null; }
+    let extra = {};
+    switch (msg.do) {
+      case 'open': { progress('reading the file'); await tick(); const pos = msg.positions || await readModel(msg.name, msg.buffer); progress('checking the mesh'); await tick(); const t = toSolid(pos); loadSolid(t.solid, t); setup(msg); break; }
+      case 'sample': loadSolid(SAMPLES[msg.name](), { fix: 'none', shells: 1 }); setup(msg); break;
+      case 'setup': setup(msg); break;
+      case 'settings': break;
+      case 'cut': cut(msg); break;
+      case 'auto': extra.auto = await auto(msg, progress); break;
+      case 'join': join(msg.id); break;
+      case 'turn': { const over = { ...state.over }; if (msg.down) over[msg.id] = unit(msg.down); else delete over[msg.id]; commit({ leaves: state.leaves, over }); break; }
+      case 'undo': if (past.length) { future.push(state); state = past.pop(); } break;
+      case 'redo': if (future.length) { past.push(state); state = future.pop(); } break;
+      case 'reset': { const kids = made.filter(n => !n.parent && n !== root); commit({ leaves: kids.length ? kids : [root], over: {} }); break; }
+      case 'export': return { file: await exportFile(msg) };
+      default: throw new Error('unknown request ' + msg.do);
+    }
+    progress('turning and packing the parts'); await tick();
+    return { ...finish(), ...extra };
+  }
+  function bake(mesh, m) { const v = mesh.verts, o = new Float32Array(v.length); for (let i = 0; i < v.length; i += 3) for (let k = 0; k < 3; k++) o[i + k] = m[k] * v[i] + m[4 + k] * v[i + 1] + m[8 + k] * v[i + 2] + m[12 + k]; return { verts: o, tris: mesh.tris }; }
+  // the page takes over the mesh arrays, so exports are built from a fresh pass
+  const plateParts = (r, i) => [...r.plates[i].pieces.map(p => ({ name: r.pieces[p.piece].label, ...bake(r.pieces[p.piece], p.m) })), ...r.plates[i].pins.map((p, k) => ({ name: 'pin' + (k + 1), ...bake(r.pins[p.kind].mesh, p.m) }))];
+  async function exportFile({ kind, plate = 0, base = 'model' }) {
+    const r = result || finish(), pad = i => String(i + 1).padStart(2, '0');
+    if (kind === 'plate') return { name: `${base}_plate${pad(plate)}.3mf`, data: await write3MF(plateParts(r, plate)) };
+    const files = {};
+    if (kind === 'plates') { if (r.plates.length === 1) return { name: `${base}_plate01.3mf`, data: await write3MF(plateParts(r, 0)) }; for (let i = 0; i < r.plates.length; i++) files[`${base}_plate${pad(i)}.3mf`] = await write3MF(plateParts(r, i)); return { name: `${base}_plates.zip`, data: await zip(files) }; }
+    if (kind === 'platestl') return { name: `${base}_plate${pad(plate)}.stl`, data: writeSTL(plateParts(r, plate)) };
+    r.plates.forEach(pl => pl.pieces.forEach(p => { const k = r.pieces[p.piece], m = [...p.m]; m[12] = m[13] = 0; files[`${base}_${k.label}.stl`] = writeSTL([bake(k, m)]); }));
+    r.pins.forEach(p => { files[`${base}_pin_${p.dia}x${p.len}mm_print${p.n}.stl`] = writeSTL([p.mesh]); });
+    return { name: `${base}_parts.zip`, data: await zip(files, true) };
+  }
+  return { handle, cancel() { cancelled = true; }, _: { toSolid, shape, meshOf, turnBest, get state() { return state; }, get root() { return root; } } };
+}
+function distTri(p, a, b, c) {   // distance from a point to a triangle (Ericson, Real-Time Collision Detection)
+  const s = (x, y) => [x[0] - y[0], x[1] - y[1], x[2] - y[2]], ab = s(b, a), ac = s(c, a), ap = s(p, a), d1 = dot(ab, ap), d2 = dot(ac, ap), far = q => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+  if (d1 <= 0 && d2 <= 0) return far(a);
+  const bp = s(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp); if (d3 >= 0 && d4 <= d3) return far(b);
+  const vc = d1 * d4 - d3 * d2; if (vc <= 0 && d1 >= 0 && d3 <= 0) return far(add(a, mul(ab, d1 / (d1 - d3))));
+  const cp = s(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp); if (d6 >= 0 && d5 <= d6) return far(c);
+  const vb = d5 * d2 - d1 * d6; if (vb <= 0 && d2 >= 0 && d6 <= 0) return far(add(a, mul(ac, d2 / (d2 - d6))));
+  const va = d3 * d6 - d5 * d4; if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) return far(add(b, mul(s(c, b), (d4 - d3) / (d4 - d3 + d5 - d6))));
+  const q = 1 / (va + vb + vc); return far(add(a, add(mul(ab, vb * q), mul(ac, vc * q))));
+}
