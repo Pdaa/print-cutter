@@ -1,6 +1,6 @@
 // The geometry behind Print Cutter: repair, analysis, cutting, turning, joints and packing.
 // Works on solids from the Manifold library (vendor/manifold.js). Units are mm, Z is up.
-import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.0.0';
+import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.1.0';
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -12,15 +12,16 @@ export function frame(w) { const u = unit(cross(Math.abs(w[2]) < 0.9 ? [0, 0, 1]
 const DOWN = [0, 0, -1];
 
 export const DEFAULTS = {
-  bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12,
+  bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12, hide: 60,
   joint: 'pins', pinD: 6, pinL: 16, play: 0.15
 };
 const MARGIN = 4, GAP = 5;   // free edge around the bed, and the space between parts
 const PER_PIECE = { fit: Infinity, balanced: 0.05, least: 0.012 };   // what one more piece must save, as a share of the model's volume
 
 export function makeEngine(M, Reducer) {
+  const bar = () => Math.max(PER_PIECE[S.goal] * (1 - 0.0125 * S.hide), Math.min(S.goal === 'least' ? 0.006 : 0.012, PER_PIECE[S.goal]));   // a joint nobody sees may save less
   const { Manifold, CrossSection, Mesh } = M;
-  let S = { ...DEFAULTS }, root = null, state = null, past = [], future = [], made = [], nextId = 1, info = null, total = 1, cancelled = false, cache = new Map(), result = null;
+  let S = { ...DEFAULTS }, root = null, state = null, past = [], future = [], made = [], nextId = 1, info = null, total = 1, cancelled = false, field = null, cache = new Map(), result = null;
 
   /* ---------- meshes ---------- */
   const meshOf = man => { const m = man.getMesh(), n = m.numProp; let v = m.vertProperties;
@@ -150,7 +151,8 @@ export function makeEngine(M, Reducer) {
       const d = dot(m, [V[a], V[a + 1], V[a + 2]]), k = m.map(x => Math.round(x * 25)).join() + ',' + Math.round(d / (diag * 0.004)), f = flats.get(k);
       if (f) { f.area += L / 2; if (L / 2 > f.big) { f.big = L / 2; f.n = m; f.d = d; } } else flats.set(k, { area: L / 2, big: L / 2, n: m, d });
     }
-    return { V, T, N, A, n, lo, hi, diag, surface, volume: man.volume(), flats: [...flats.values()].filter(f => f.area > surface * 0.004).sort((a, b) => b.area - a.area).slice(0, 24) };
+    const h = man.hull(), O = meshOf(h).verts; h.delete();
+    return { V, T, N, A, O, n, lo, hi, diag, surface, volume: man.volume(), flats: [...flats.values()].filter(f => f.area > surface * 0.004).sort((a, b) => b.area - a.area).slice(0, 24) };
   }
   function simple(man) {   // a light copy for planning
     const b = man.boundingBox(), d = Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]), same = q => Math.abs(q.volume() / man.volume() - 1) < 0.02;
@@ -172,8 +174,8 @@ export function makeEngine(M, Reducer) {
     return p.length < 3 ? p : [...half(p), ...half(p.reverse())];
   }
   function footprint(sh, u, v) {   // turn around the vertical so the outline takes the smallest box that fits the bed
-    const P = new Float32Array(sh.V.length / 3 * 2);
-    for (let i = 0, j = 0; i < sh.V.length; i += 3) { const p = [sh.V[i], sh.V[i + 1], sh.V[i + 2]]; P[j++] = dot(p, u); P[j++] = dot(p, v); }
+    const P = new Float32Array(sh.O.length / 3 * 2);
+    for (let i = 0, j = 0; i < sh.O.length; i += 3) { const p = [sh.O[i], sh.O[i + 1], sh.O[i + 2]]; P[j++] = dot(p, u); P[j++] = dot(p, v); }
     const H = hull2(P), W = S.bw - 2 * MARGIN, D = S.bd - 2 * MARGIN, tries = [0, Math.PI / 12, Math.PI / 6, Math.PI / 4, Math.PI / 3, Math.PI * 5 / 12];
     for (let i = 0; i < H.length; i++) { const a = H[i], b = H[(i + 1) % H.length]; if (Math.hypot(b[0] - a[0], b[1] - a[1]) > sh.diag * 0.03) tries.push(-Math.atan2(b[1] - a[1], b[0] - a[0])); }
     let best = null;
@@ -193,7 +195,7 @@ export function makeEngine(M, Reducer) {
     for (let i = 0; i < sh.n; i++) { const n = N[i * 3] * w[0] + N[i * 3 + 1] * w[1] + N[i * 3 + 2] * w[2]; if (n > L) continue; const a = Z[T[i * 3]] - z0, b = Z[T[i * 3 + 1]] - z0, c = Z[T[i * 3 + 2]] - z0; if (Math.max(a, b, c) < 0.3) { contact += A[i]; continue; } sup += -n * A[i] * (a + b + c) / 3; touch += A[i]; }
     return { down, w, height: z1 - z0, z0, sup, touch, contact };
   }
-  function exact(sh, q, cells = 56) {   // supports measured column by column, standing on the bed or on the part itself
+  function exact(sh, q, cells = 40) {   // supports measured column by column, standing on the bed or on the part itself
     if (q.sup < 1) { q.exact = true; return q; }
     const [u, v] = frame(q.w), { V, T, N } = sh, R = new Float32Array(V.length), L = lim(); let x0 = 1e30, y0 = 1e30, x1 = -1e30, y1 = -1e30;
     for (let i = 0; i < V.length; i += 3) { const p = [V[i], V[i + 1], V[i + 2]], x = dot(p, u), y = dot(p, v); R[i] = x; R[i + 1] = y; R[i + 2] = dot(p, q.w) - q.z0; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
@@ -216,7 +218,7 @@ export function makeEngine(M, Reducer) {
     const push = d => { if (!dirs.some(e => dot(e, d) > 0.9995)) dirs.push(d); };
     hints.forEach(push); sh.flats.slice(0, deep ? 24 : 6).forEach(f => push(f.n)); AXES.forEach(push); if (deep) FAN.forEach(push);
     const small = sh.diag <= Math.min(S.bw, S.bd) - 2 * MARGIN && sh.diag <= S.bh, huge = 50 * total;
-    const look = (d, ex) => { const q = quick(sh, d); if (ex) exact(sh, q, deep ? 110 : 56); q.cost = cost(sh, q); q.fits = true;
+    const look = (d, ex) => { const q = quick(sh, d); if (ex) exact(sh, q, deep ? 110 : 40); q.cost = cost(sh, q); q.fits = true;
       if (!small) { const [u, v] = frame(q.w); q.fits = q.height <= S.bh + 0.01 && footprint(sh, u, v).fits; if (!q.fits) q.cost += huge; } return q; };
     const rank = dirs.map(d => look(d, false)).sort((a, b) => a.cost - b.cost), top = rank.slice(0, deep ? 14 : 3);
     let best = top.map(q => look(q.down, true)).sort((a, b) => a.cost - b.cost)[0];
@@ -237,18 +239,30 @@ export function makeEngine(M, Reducer) {
   function node(man, parent = null, cut = null, side = 0) { const n = { id: nextId++, man, parent, cut, side, lo: null, sh: null }; made.push(n); return n; }
   const light = n => { n.lo ||= simple(n.man); n.sh ||= shape(n.lo); return n; };
   function parts(man, dust) { const all = man.decompose(), keep = []; for (const p of all) if (p.volume() > dust) keep.push(p); else p.delete(); man.delete(); return keep; }
-  function split(n, w, d) {
-    const [a, b] = n.man.splitByPlane(w, d), dust = Math.max(0.5, n.man.volume() * 1e-5), A = parts(a, dust), B = parts(b, dust);
-    if (!A.length || !B.length) { [...A, ...B].forEach(x => x.delete()); return null; }
+  // Cuts along a plane. With a spot { at, side } only the limb that touches the plane there comes off,
+  // and everything else the plane passes through stays whole. side 0 takes off the smaller of the two.
+  function sever(man, w, d, spot, dust) {
+    const [a, b] = man.splitByPlane(w, d), all = [...parts(a, dust).map(m => ({ m, side: 1 })), ...parts(b, dust).map(m => ({ m, side: -1 }))];
+    if (!all.some(p => p.side > 0) || !all.some(p => p.side < 0)) { all.forEach(p => p.m.delete()); return null; }
+    if (!spot || all.length === 2) return all;
+    let limb = null;
+    const near = [1, -1].map(side => { let best = null; for (const p of all) if (p.side === side) { const { verts: v } = meshOf(p.m); let g = 1e30; for (let i = 0; i < v.length; i += 3) if (Math.abs(v[i] * w[0] + v[i + 1] * w[1] + v[i + 2] * w[2] - d) < 0.02) g = Math.min(g, Math.hypot(v[i] - spot.at[0], v[i + 1] - spot.at[1], v[i + 2] - spot.at[2])); if (!best || g < best.g) best = { p, g, v: p.m.volume() }; } return best; });
+    limb = spot.side ? near[spot.side > 0 ? 0 : 1].p : (near[0].v < near[1].v ? near[0] : near[1]).p;
+    const rest = parts(man.subtract(limb.m), dust); all.forEach(p => { if (p !== limb) p.m.delete(); });
+    if (!rest.length) { limb.m.delete(); return null; }
+    return [limb, ...rest.map(m => ({ m, side: -limb.side }))];
+  }
+  function split(n, w, d, spot) {
+    const all = sever(n.man, w, d, spot, Math.max(0.5, n.man.volume() * 1e-5)); if (!all) return null;
     const cut = { n: w, d };
-    return [...A.map(m => node(m, n, cut, 1)), ...B.map(m => node(m, n, cut, -1))];
+    return all.map(p => node(p.m, n, cut, p.side));
   }
   function commit(next) { past.push(state); if (past.length > 100) past.shift(); future = []; state = next; }
   const pick = ids => state.leaves.filter(n => !ids || !ids.length || ids.includes(n.id));
-  function cut({ ids, n, d }) {
+  function cut({ ids, n, d, at }) {
     const w = unit(n), out = []; let hit = 0;
     const chosen = new Set(pick(ids));
-    for (const l of state.leaves) { const c = chosen.has(l) && split(l, w, d); if (c) { out.push(...c); hit++; } else out.push(l); }
+    for (const l of state.leaves) { const c = chosen.has(l) && split(l, w, d, at ? { at, side: 0 } : null); if (c) { out.push(...c); hit++; } else out.push(l); }
     if (!hit) throw new Error('That cut misses the model.');
     commit({ leaves: out, over: state.over });
   }
@@ -259,24 +273,100 @@ export function makeEngine(M, Reducer) {
     rest.splice(at, 0, n.parent); commit({ leaves: rest, over: state.over });
   }
 
+  /* ---------- where would a seam go unnoticed? ---------- */
+  // Along creases and edges, where two surfaces meet, and in sheltered spots such as a neck or an armpit.
+  function edgesOf(sh) {
+    const E = new Map(), out = [], { V, T, N } = sh, pt = i => [V[i * 3], V[i * 3 + 1], V[i * 3 + 2]], nv = V.length / 3;
+    for (let i = 0; i < T.length; i += 3) for (let e = 0; e < 3; e++) {
+      const a = T[i + e], b = T[i + (e + 1) % 3], back = E.get(b * nv + a);
+      if (back === undefined) { E.set(a * nv + b, i); continue; }
+      const n = [N[i], N[i + 1], N[i + 2]], m = [N[back], N[back + 1], N[back + 2]], turn = Math.acos(Math.max(-1, Math.min(1, dot(n, m)))) * 180 / Math.PI;
+      if (turn < 28) continue;
+      const p = pt(a), q = pt(b), c = add(mul(add(pt(T[back]), add(pt(T[back + 1]), pt(T[back + 2]))), 1 / 3), mul(p, -1)), inner = dot(n, c) > 0, L = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]);
+      if (L > 1e-6) out.push({ p, q, L, dir: mul(add(q, mul(p, -1)), 1 / L), h: Math.min(1, (turn - 18) / 40) * (inner ? 1 : 0.65), inner });
+    }
+    return out;
+  }
+  function survey(n) {
+    const sh = light(n).sh, s = sh.diag / 70, r = Math.max(0.8, sh.diag * 0.007), grid = new Map(), E = edgesOf(sh);
+    const cell = (p, k = [0, 0, 0]) => (Math.floor((p[0] - sh.lo[0]) / s) + k[0] + 4) + 256 * ((Math.floor((p[1] - sh.lo[1]) / s) + k[1] + 4) + 256 * (Math.floor((p[2] - sh.lo[2]) / s) + k[2] + 4));
+    const put = o => { const k = cell(o.at); (grid.get(k) || grid.set(k, []).get(k)).push(o); };
+    for (const e of E) for (let i = 0, k = Math.ceil(e.L / (r * 1.2)); i < k; i++) put({ at: add(e.p, mul(e.dir, e.L * (i + 0.5) / k)), dir: e.dir, h: e.h });
+    const step = Math.max(s * s, sh.surface / 3500), far = sh.diag * 0.3; let carry = 0, seed = 1;
+    const rnd = () => (seed = seed * 16807 % 2147483647) / 2147483647;
+    for (let i = 0; i < sh.n; i++) for (carry += sh.A[i] / step; carry >= 1 || (carry > 0 && rnd() < carry); carry--) {   // how much of the open air does this spot see?
+      let u = rnd(), v = rnd(); if (u + v > 1) { u = 1 - u; v = 1 - v; }
+      const a = sh.T[i * 3] * 3, b = sh.T[i * 3 + 1] * 3, c = sh.T[i * 3 + 2] * 3, m = [sh.N[i * 3], sh.N[i * 3 + 1], sh.N[i * 3 + 2]];
+      const at = [0, 1, 2].map(k => sh.V[a + k] + u * (sh.V[b + k] - sh.V[a + k]) + v * (sh.V[c + k] - sh.V[a + k])), from = add(at, mul(m, sh.diag * 5e-4)); let shut = 0, all = 0;
+      for (let k = 0; k < FAN.length; k += 3) { const f = dot(FAN[k], m); if (f < 0.12) continue; all += f; if (n.lo.rayCast(from, add(from, mul(FAN[k], far))).length) shut += f; }
+      put({ at, h: Math.min(1, Math.max(all ? shut / all * 1.7 : 0, m[2] < -0.8 ? 0.5 : 0)) });
+    }
+    const hidden = (p, dir) => {   // 0 in plain sight, 1 out of sight
+      let edge = 0, w = 0, h = 0;
+      for (let x = -1; x < 2; x++) for (let y = -1; y < 2; y++) for (let z = -1; z < 2; z++) for (const o of grid.get(cell(p, [x, y, z])) || []) {
+        const g = Math.hypot(o.at[0] - p[0], o.at[1] - p[1], o.at[2] - p[2]);
+        if (o.dir) { if (g < r * 1.3 && o.h > edge && Math.abs(dot(o.dir, dir)) > 0.75) edge = o.h; } else { const q = 1 / (g + s * 0.2) ** 2; w += q; h += q * o.h; }
+      }
+      return Math.max(edge, w ? h / w : 0);
+    };
+    // planes that follow the creases: take three points of one, see how much crease lies in their plane
+    const C = E.filter(e => e.h > 0.3), planes = [], tol = Math.max(0.15, sh.diag * 0.0025), sum = C.reduce((t, e) => t + e.L, 0), left = new Set(C);
+    const acc = []; { let t = 0; for (const e of C) acc.push(t += e.L * (e.inner ? 3 : 1)); }
+    const any = () => { const t = rnd() * acc[acc.length - 1]; let a = 0, b = acc.length - 1; while (a < b) { const m = a + b >> 1; if (acc[m] < t) a = m + 1; else b = m; } return C[a]; };
+    for (let round = 0; round < 24 && left.size > 2 && C.length > 2; round++) {
+      let best = null;
+      for (let k = 0; k < 160; k++) {
+        const e = any(); if (!left.has(e)) continue;
+        const near = C.length > 60 ? Array.from({ length: 12 }, any).filter(o => o !== e && left.has(o)).sort((a, b) => Math.hypot(a.p[0] - e.p[0], a.p[1] - e.p[1], a.p[2] - e.p[2]) - Math.hypot(b.p[0] - e.p[0], b.p[1] - e.p[1], b.p[2] - e.p[2]))[k % 3] : any(); if (!near) continue;
+        const c = cross(e.dir, add(near.q, mul(e.p, -1))); if (Math.hypot(...c) < 1e-3 * sh.diag) continue;
+        const w = unit(c), d = dot(w, e.p); let got = 0; for (const o of left) if (Math.abs(dot(w, o.p) - d) < tol && Math.abs(dot(w, o.q) - d) < tol) got += o.L * o.h * (o.inner ? 2 : 1);
+        if (!best || got > best.got) best = { w, d, got };
+      }
+      if (!best || best.got < sh.diag * 0.05) break;
+      for (const o of [...left]) if (Math.abs(dot(best.w, o.p) - best.d) < tol && Math.abs(dot(best.w, o.q) - best.d) < tol) left.delete(o);
+      planes.push(best);
+    }
+    return { hidden, planes, ref: 4 * Math.cbrt(sh.volume), sum };
+  }
+  const map = () => field ||= survey(root);
+  // the outline of the fresh face a cut left on a piece: its length, how much of it shows, its area and one spot on it
+  function seam(sh, w, d) {
+    const cap = new Set(), { V, T, N, A } = sh, nv = V.length / 3, F = map(); let area = 0, len = 0, vis = 0, at = null;
+    for (let i = 0; i < sh.n; i++) if (Math.abs(N[i * 3] * w[0] + N[i * 3 + 1] * w[1] + N[i * 3 + 2] * w[2]) > 0.999 && [0, 1, 2].every(k => { const a = T[i * 3 + k] * 3; return Math.abs(V[a] * w[0] + V[a + 1] * w[1] + V[a + 2] * w[2] - d) < 0.01; })) { area += A[i]; for (let k = 0; k < 3; k++) cap.add(T[i * 3 + k] * nv + T[i * 3 + (k + 1) % 3]); }
+    for (const e of cap) { const b = e % nv, a = (e - b) / nv; if (cap.has(b * nv + a)) continue; const p = [V[a * 3], V[a * 3 + 1], V[a * 3 + 2]], q = [V[b * 3], V[b * 3 + 1], V[b * 3 + 2]], v = add(q, mul(p, -1)), L = Math.hypot(...v); if (L < 1e-6) continue;
+      const k = Math.min(12, Math.ceil(L / (sh.diag * 0.03 + 1))); for (let i = 0; i < k; i++) vis += L / k * (1 - F.hidden(add(p, mul(v, (i + 0.5) / k)), mul(v, 1 / L))); len += L; at ||= p; }
+    return { area, len, vis, at };
+  }
+  const shows = vis => S.hide / 100 * 0.16 * total * vis / map().ref;
+
   /* ---------- automatic cutting ---------- */
   function measure(sh, hints) {
     const q = turnBest(sh, hints); let c = q.fits ? q.cost : q.cost - 50 * total;
     return { q, cost: c + (q.fits ? 0 : (boxes(sh) - 1) * 50 * total), fits: q.fits };
   }
-  function tryCut(n, w, d) {   // what would the pieces cost after this cut?
-    const sh = n.sh, [a, b] = n.lo.splitByPlane(w, d), dust = Math.max(0.5, sh.volume * 1e-5), all = [...parts(a, dust).map(m => [m, w]), ...parts(b, dust).map(m => [m, mul(w, -1)])];
-    let c = 0, area = -sh.surface, tiny = 0, ok = all.length > 1, k = 0; const least = Math.min(...all.map(x => x[0].volume()));
-    for (const [m, s] of all) {
-      if (ok) {
-        const p = shape(m), t = Math.abs(w[0]) * (p.hi[0] - p.lo[0]) + Math.abs(w[1]) * (p.hi[1] - p.lo[1]) + Math.abs(w[2]) * (p.hi[2] - p.lo[2]);
-        area += p.surface; if (p.volume < total * 0.002) tiny++;
-        if (t < 3) ok = false;
-        const v = measure(p, [mul(s, -1)]); c += v.cost; k++;
-      }
-      m.delete();
+  // what would the pieces cost after this cut? Tries the plane all the way through, and each limb it could take off alone
+  function tryCut(man, sh, w, d, most) {
+    const dust = Math.max(0.5, sh.volume * 1e-5), all = sever(man, w, d, null, dust), out = []; if (!all) return out;
+    const deep = p => Math.abs(w[0]) * (p.hi[0] - p.lo[0]) + Math.abs(w[1]) * (p.hi[1] - p.lo[1]) + Math.abs(w[2]) * (p.hi[2] - p.lo[2]);
+    for (const p of all) { p.sh = shape(p.m); p.seam = seam(p.sh, w, d); }
+    const value = p => p.cost ??= measure(p.sh, [mul(w, p.side)].map(x => mul(x, -1))).cost;
+    const judge = (list, sm, spot) => {
+      const fixed = shows(sm.vis) + 0.8 * sm.area; if (fixed > most) return;
+      if (list.some(p => deep(p.sh) < 3)) return;
+      const least = Math.min(...list.map(p => p.sh.volume)), tiny = list.filter(p => p.sh.volume < total * 0.002).length;
+      let c = fixed + tiny * 0.05 * total + 0.08 * total * Math.max(0, 1 - least / (0.12 * sh.volume)) * (list.length > 2 ? 0.5 : sm.vis < 0.5 * sm.len ? 0.15 : 1) + 0.01 * total * (1 - 2 * least / sh.volume);
+      for (const p of list) c += value(p);
+      out.push({ cost: c, n: list.length, w, d, spot, vis: sm.vis, len: sm.len });
+    };
+    const up = all.filter(p => p.side > 0); judge(all, up.reduce((t, p) => ({ vis: t.vis + p.seam.vis, len: t.len + p.seam.len, area: t.area + p.seam.area }), { vis: 0, len: 0, area: 0 }), null);
+    if (all.length > 2) for (const p of all) {
+      if (!p.seam.at || p.sh.volume < total * 0.004 || p.sh.volume > sh.volume * 0.6 || deep(p.sh) < 3 || shows(p.seam.vis) > most) continue;
+      const rest = parts(man.subtract(p.m), dust).map(m => ({ m, side: -p.side, sh: shape(m) }));
+      if (rest.length) judge([p, ...rest], p.seam, { at: p.seam.at, side: p.side });
+      rest.forEach(q => q.m.delete());
     }
-    return ok ? { cost: c + 0.8 * Math.max(0, area) / 2 + tiny * 0.05 * total + 0.08 * total * Math.max(0, 1 - least / (0.12 * sh.volume)) * (all.length === 2 ? 1 : 0.5) + 0.01 * total * (1 - 2 * least / sh.volume), n: k, w, d } : null;
+    all.forEach(p => p.m.delete());
+    return out;
   }
   function principal(sh) {   // the shape's own long, middle and short directions
     const m = [0, 0, 0], C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]; let W = 0;
@@ -289,18 +379,40 @@ export function makeEngine(M, Reducer) {
   }
   const tick = () => new Promise(r => setTimeout(r));
   async function bestCut(n, onStep) {
-    const sh = light(n).sh, base = measure(sh, []), list = [], AX = [[0, 0, 1], [1, 0, 0], [0, 1, 0]];
+    const sh = light(n).sh, base = measure(sh, []), list = [], snug = Math.max(0.2, sh.diag * 0.0008), AX = [[0, 0, 1], [1, 0, 0], [0, 1, 0]];
     const range = w => { let a = 1e30, b = -1e30; for (let i = 0; i < sh.V.length; i += 3) { const d = sh.V[i] * w[0] + sh.V[i + 1] * w[1] + sh.V[i + 2] * w[2]; if (d < a) a = d; if (d > b) b = d; } return [a, b]; };
     const sweep = (w, k) => { const [a, b] = range(w); for (let i = 1; i < k; i++) list.push({ w, d: a + (b - a) * i / k, step: (b - a) / k }); };
     for (const w of AX) sweep(w, 16);
     for (const w of principal(sh)) if (!AX.some(a => Math.abs(dot(a, w)) > 0.985)) sweep(w, 10);
     for (const w of [[1, 0, 1], [1, 0, -1], [0, 1, 1], [0, 1, -1], [1, 1, 0], [1, -1, 0]]) sweep(unit(w), 7);
-    for (const f of sh.flats) if (f.area > sh.surface * 0.01) { const [a, b] = range(f.n); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.n, d: f.d, step: 0 }); }
+    for (const f of sh.flats) if (f.area > sh.surface * 0.01) { const [a, b] = range(f.n); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.n, d: f.d - snug, step: 0 }, { w: f.n, d: f.d + snug, step: 0 }); }
     if (!base.fits) for (const w of AX) { const [a, b] = range(w), L = b - a; for (const s of [S.bw, S.bd].map(x => x - 2 * MARGIN).concat(S.bh)) if (L > s) list.push({ w, d: a + s - 0.5, step: 0 }, { w, d: b - s + 0.5, step: 0 }); }
+    for (const f of map().planes) { const [a, b] = range(f.w); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.w, d: f.d - snug, step: 0 }, { w: f.w, d: f.d + snug, step: 0 }); }
+    const found = [], score = r => { r.gain = base.cost - r.cost; r.score = r.gain - (r.n - 1) * Math.min(0.05, bar()) * total; return r; };
     let best = null;
-    const see = c => { const r = tryCut(n, c.w, c.d); if (r) { r.gain = base.cost - r.cost; r.step = c.step; r.score = r.gain - (r.n - 1) * Math.min(0.05, PER_PIECE[S.goal]) * total; if (!best || r.score > best.score) best = r; } };
-    for (let i = 0; i < list.length; i++) { see(list[i]); if (i % 12 === 11) { onStep(i / list.length); await tick(); if (cancelled) return { base, best }; } }
-    if (best && best.step) for (const s of [0.5, 0.25]) { const c = best; for (const q of [-s, s]) see({ w: c.w, d: c.d + q * c.step, step: c.step }); }
+    const see = c => { for (const r of tryCut(n.lo, sh, c.w, c.d, base.fits ? Math.max(0.05 * total, base.cost - (best ? Math.min(0, best.gain) : 0)) : Infinity)) { score(r); r.step = c.step; found.push(r); if (!best || r.score > best.score) best = r; } };
+    for (let i = 0; i < list.length; i++) { see(list[i]); if (i % 12 === 11) { onStep(i / list.length * 0.85); await tick(); if (cancelled) return { base, best }; } }
+    // slide and tilt the most promising ones a little: a neck is rarely quite level
+    for (const c0 of found.filter(r => r.step).sort((a, b) => b.score - a.score).slice(0, 3)) { let c = c0; for (const s of [0.5, 0.25]) {
+      const [u, v] = frame(c.w), sm = c.spot ? c.spot.at : mul(add(sh.lo, sh.hi), 0.5), tries = [-s, s].map(q => ({ w: c.w, d: c.d + q * c0.step }));
+      if (S.hide) for (const x of [u, v]) for (const q of [-s, s]) { const w = unit(add(c.w, mul(x, q * 0.35))), e = add(sm, mul(c.w, c.d - dot(sm, c.w))); tries.push({ w, d: dot(w, e) }); }
+      for (const t of tries) { const k = found.length; see({ ...t, step: c0.step }); for (const r of found.slice(k)) if (r.score > c.score) c = r; }
+    } await tick(); if (cancelled) return { base, best }; }
+    if (best) best.plan = [best];
+    // two arms only pay off when both come off, so try the well-hidden cuts together as well
+    if (S.goal !== 'fit' || !base.fits) {
+      const good = []; for (const r of found.filter(r => r.vis < 0.55 * r.len).sort((a, b) => b.score - a.score)) { if (good.length >= 9) break; if (!good.some(g => Math.abs(dot(g.w, r.w)) > 0.97 && Math.abs(dot(g.w, r.w) * r.d - g.d) < sh.diag * 0.03 && (!g.spot || !r.spot || Math.hypot(...add(g.spot.at, mul(r.spot.at, -1))) < sh.diag * 0.08))) good.push(r); }
+      const together = plan => {   // each next cut goes to the biggest piece left
+        let list = [{ m: n.lo, sh, keep: true }], c = 0;
+        for (const q of plan) { list.sort((a, b) => b.m.volume() - a.m.volume()); const big = list.shift(), got = sever(big.m, q.w, q.d, q.spot, Math.max(0.5, sh.volume * 1e-5)); if (!got) { list.push(big); list.forEach(p => p.keep || p.m.delete()); return null; } if (!big.keep) big.m.delete(); list.push(...got.map(p => ({ ...p, w: q.w }))); c += shows(q.vis); }
+        const count = list.length; let bad = false; for (const p of list) { p.sh = shape(p.m); if (p.sh.volume < total * 0.002) bad = true; c += measure(p.sh, [mul(p.w, -p.side)]).cost; p.m.delete(); }
+        return bad ? null : score({ cost: c, n: count, plan, vis: 0, len: 0 });
+      };
+      let pair = null; const tried = (p) => { const r = together(p); if (r && (!pair || r.score > pair.score)) pair = r; };
+      for (let i = 0; i < good.length; i++) { for (let j = i + 1; j < good.length; j++) tried([good[i], good[j]]); onStep(0.85 + 0.15 * i / good.length); await tick(); if (cancelled) return { base, best }; }
+      if (pair) for (let grown = true; grown && pair.plan.length < 6;) { const was = pair; for (const g of good) if (!was.plan.includes(g)) tried([...was.plan, g]); grown = pair !== was; await tick(); }
+      if (pair && pair.score > best.score + 0.01 * total) best = pair;
+    }
     return { base, best };
   }
   async function auto({ ids }, progress) {
@@ -308,18 +420,33 @@ export function makeEngine(M, Reducer) {
     let leaves = [...state.leaves]; const todo = new Set(pick(ids)), start = leaves.length; let cuts = 0, capped = false;
     while (todo.size && !cancelled) {
       let n = null, worst = -1;
-      for (const l of todo) { const m = l.m ||= measure(light(l).sh, l.cut ? [mul(l.cut.n, -l.side)] : []); if (m.fits && (S.goal === 'fit' || m.cost < PER_PIECE[S.goal] * total)) { todo.delete(l); continue; } if (m.cost > worst) { worst = m.cost; n = l; } }
+      for (const l of todo) { const m = l.m ||= measure(light(l).sh, l.cut ? [mul(l.cut.n, -l.side)] : []); if (m.fits && (S.goal === 'fit' || m.cost < bar() * total)) { todo.delete(l); continue; } if (m.cost > worst) { worst = m.cost; n = l; } }
       if (!n) break;
       if (leaves.length >= S.max) { capped = [...todo].some(l => !l.m.fits); break; }
       const r = await bestCut(n, f => progress(`cut ${cuts + 1}: trying planes ${Math.round(f * 100)}%`));
       if (cancelled) break;
       todo.delete(n);
-      if (!r.best || (r.base.fits && r.best.gain < (r.best.n - 1) * PER_PIECE[S.goal] * total) || leaves.length + r.best.n - 1 > S.max + (r.base.fits ? 0 : 2)) continue;
-      const kids = split(n, r.best.w, r.best.d); if (!kids) continue;
-      leaves.splice(leaves.indexOf(n), 1, ...kids); kids.forEach(k => todo.add(k)); cuts++;
+      if (!r.best || (r.base.fits && r.best.gain < (r.best.n - 1) * bar() * total) || leaves.length + r.best.n - 1 > S.max + (r.base.fits ? 0 : 2)) continue;
+      let big = n; for (const c of r.best.plan || [r.best]) {
+        const kids = split(big, c.w, c.d, c.spot); if (!kids) continue;
+        leaves.splice(leaves.indexOf(big), 1, ...kids); todo.delete(big); kids.forEach(k => todo.add(k)); cuts++;
+        big = leaves.filter(l => under(l, n)).reduce((a, b) => b.man.volume() > a.man.volume() ? b : a);
+      }
     }
     if (cuts) commit({ leaves, over: state.over });
     return { cuts, made: leaves.length - start, capped, stopped: cancelled };
+  }
+
+  // moves a plane set by hand to the best hidden place close by
+  function snap({ ids, n, d, at }) {
+    const man = pick(ids).map(l => light(l).lo), w0 = unit(n), sh = root.sh, reach = sh.diag * 0.07, list = [], [u, v] = frame(w0), mid = at || mul(add(sh.lo, sh.hi), 0.5), c = add(mid, mul(w0, d - dot(mid, w0))), snug = Math.max(0.2, sh.diag * 0.0008);
+    for (const f of [...map().planes, ...sh.flats.map(f => ({ w: f.n, d: f.d }))]) { const s = dot(f.w, w0) < 0 ? -1 : 1, w = mul(f.w, s), e = f.d * s; if (dot(w, w0) > (at ? 0.65 : 0.85) && Math.abs(dot(w, c) - e) < reach) list.push([w, e - snug], [w, e + snug]); }
+    for (let i = -8; i <= 8; i++) for (const [a, b] of [[0, 0], [0.12, 0], [-0.12, 0], [0, 0.12], [0, -0.12]]) { const w = unit(add(w0, add(mul(u, a), mul(v, b)))); list.push([w, dot(w, c) + reach * i / 8]); }
+    let best = null;
+    for (const [w, e] of list) { let len = 0, vis = 0, spot = null, area = 0; for (const m of man) { const all = sever(m, w, e, at ? { at: add(at, mul(w, e - dot(at, w))), side: 0 } : null, 0.5); if (!all) continue; const one = at ? [all[0]] : all.filter(p => p.side > 0); for (const p of one) { const q = seam(shape(p.m), w, e); len += q.len; vis += q.vis; area += q.area; spot ||= q.at; } all.forEach(p => p.m.delete()); }
+      const score = vis + 0.12 * len + area / sh.diag + 0.6 * Math.abs(dot(w, c) - e) + 0.03 * sh.diag * (1 - dot(w, w0)); if (len && (!best || score < best.score)) best = { score, n: w, d: e, at: at ? spot : null, hidden: 1 - vis / len }; }
+    if (!best) throw new Error('There is nothing to cut there.');
+    return { plane: best };
   }
 
   /* ---------- joints ---------- */
@@ -440,14 +567,16 @@ export function makeEngine(M, Reducer) {
     });
     plates.forEach((pl, i) => pl.pieces.forEach(p => { pieces[p.piece].plate = i; }));
     for (const p of pieces) delete p.place;
-    const w = place(root);
-    result = { info, pieces, plates, pins, joints: J.list, missed: J.miss, whole: { sup: w.sup, fits: w.fits }, canUndo: past.length > 0, canRedo: future.length > 0, bed: [S.bw, S.bd, S.bh] };
+    const w = place(root), cuts = new Map(); let len = 0, vis = 0;
+    for (const l of leaves) for (let q = l; q.cut; q = q.parent) { const k = cuts.get(q.cut) || cuts.set(q.cut, new Set()).get(q.cut); k.add(q); }
+    for (const [c, set] of cuts) for (const side of [1, -1]) { const own = [...set].filter(q => q.side === side); if (own.length && (side > 0 || ![...set].some(q => q.side > 0))) for (const q of own) { const m = seam(light(q).sh, c.n, c.d); len += m.len; vis += m.vis; } }
+    result = { hidden: len ? 1 - vis / len : null, seams: len, info, pieces, plates, pins, joints: J.list, missed: J.miss, whole: { sup: w.sup, fits: w.fits }, canUndo: past.length > 0, canRedo: future.length > 0, bed: [S.bw, S.bd, S.bh] };
     return result;
   }
   function dirInto(n, h) { for (let q = n; q && q.cut; q = q.parent) if (q.cut === h.cut) return mul(h.w, q.side); return h.w; }
 
   /* ---------- loading ---------- */
-  function clear() { for (const n of made) { if (n.lo && n.lo !== n.man) n.lo.delete(); n.man.delete(); } made = []; past = []; future = []; cache = new Map(); state = null; root = null; }
+  function clear() { field = null; for (const n of made) { if (n.lo && n.lo !== n.man) n.lo.delete(); n.man.delete(); } made = []; past = []; future = []; cache = new Map(); state = null; root = null; }
   let source = null;   // the solid as it came, before up axis and size
   function loadSolid(solid, meta) { if (source) source.solid.delete(); source = { solid, ...meta }; }
   function setup({ up = 'z', height = 0 }) {
@@ -496,6 +625,7 @@ export function makeEngine(M, Reducer) {
       case 'undo': if (past.length) { future.push(state); state = past.pop(); } break;
       case 'redo': if (future.length) { past.push(state); state = future.pop(); } break;
       case 'reset': { const kids = made.filter(n => !n.parent && n !== root); commit({ leaves: kids.length ? kids : [root], over: {} }); break; }
+      case 'snap': return snap(msg);
       case 'export': return { file: await exportFile(msg) };
       default: throw new Error('unknown request ' + msg.do);
     }
@@ -515,7 +645,7 @@ export function makeEngine(M, Reducer) {
     r.pins.forEach(p => { files[`${base}_pin_${p.dia}x${p.len}mm_print${p.n}.stl`] = writeSTL([p.mesh]); });
     return { name: `${base}_parts.zip`, data: await zip(files, true) };
   }
-  return { handle, cancel() { cancelled = true; }, _: { toSolid, shape, meshOf, turnBest, get state() { return state; }, get root() { return root; } } };
+  return { handle, cancel() { cancelled = true; }, _: { toSolid, shape, meshOf, turnBest, get state() { return state; }, get root() { return root; }, map, seam } };
 }
 function distTri(p, a, b, c) {   // distance from a point to a triangle (Ericson, Real-Time Collision Detection)
   const s = (x, y) => [x[0] - y[0], x[1] - y[1], x[2] - y[2]], ab = s(b, a), ac = s(c, a), ap = s(p, a), d1 = dot(ab, ap), d2 = dot(ac, ap), far = q => Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);

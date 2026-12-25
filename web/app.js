@@ -1,8 +1,8 @@
 // The page: controls, the 3D view and the files. The geometry itself is in engine.js, run by worker.js.
 import * as THREE from 'three';
-import { OrbitControls } from './vendor/OrbitControls.js?v=1.0.0';
+import { OrbitControls } from './vendor/OrbitControls.js?v=1.1.0';
 
-const APP_VERSION = '1.0.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
+const APP_VERSION = '1.1.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
 const $ = id => document.getElementById(id);
 $('ver').textContent = 'v' + APP_VERSION;
 
@@ -13,8 +13,8 @@ const GOALHINT = { fit: 'Cuts only what is too big for the printer.', balanced: 
 const JOINTS = { pins: 'printed pins', filament: 'filament', none: 'none' };
 const JOINTHINT = { pins: 'Holes on both sides of each cut, and loose pins to print with the parts.', filament: 'Small holes for 16 mm bits of 1.75 mm filament.', none: 'Flat faces, just for glue.' };
 const DEMOS = ['robot', 'table', 'face'];
-const DEFAULTS = { demo: 'robot', up: 'z', bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12, joint: 'pins', pinD: 6, pinL: 16, play: 0.15 };
-const ENGINE = ['bw', 'bd', 'bh', 'overhang', 'goal', 'max', 'joint', 'pinD', 'pinL', 'play'];
+const DEFAULTS = { demo: 'robot', up: 'z', bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12, hide: 60, joint: 'pins', pinD: 6, pinL: 16, play: 0.15 };
+const ENGINE = ['bw', 'bd', 'bh', 'overhang', 'goal', 'max', 'hide', 'joint', 'pinD', 'pinL', 'play'];
 const P = { ...DEFAULTS };
 {
   const q = new URLSearchParams(location.hash.slice(1)), lists = { demo: DEMOS, up: ['x', 'y', 'z'], goal: Object.keys(GOALS), joint: Object.keys(JOINTS) };
@@ -31,13 +31,13 @@ const waiting = new Map();
 const engineReady = new Promise((done, failed) => {
   const here = async () => {
     try {
-      const { start } = await import('./start.js?v=1.0.0'), e = await start(); let queue = Promise.resolve();
+      const { start } = await import('./start.js?v=1.1.0'), e = await start(); let queue = Promise.resolve();
       send = (msg, progress) => { const run = queue.then(() => e.handle(msg, progress)); queue = run.catch(() => {}); return run; };
       cancel = () => e.cancel(); done();
     } catch (e) { failed(e); }
   };
   try {
-    const w = new Worker(new URL('./worker.js?v=1.0.0', import.meta.url), { type: 'module' }); let up = false;
+    const w = new Worker(new URL('./worker.js?v=1.1.0', import.meta.url), { type: 'module' }); let up = false;
     w.onerror = () => { if (!up) { up = true; here(); } };
     w.onmessage = ({ data }) => {
       if (data.ready) { up = true; done(); return; }
@@ -56,7 +56,7 @@ async function ask(msg, then) {
   try {
     await engineReady;
     const r = await send({ ...msg, settings: settings() }, t => { $('busyt').textContent = t; });
-    if (r.file) return r.file;
+    if (r.file) return r.file; if (r.plane) { message = ''; warn(); return r.plane; }
     R = r; const alive = new Set(R.pieces.map(p => p.id)); for (const id of [...picked]) if (!alive.has(id)) picked.delete(id);
     message = ''; then?.(r); show();
     return r;
@@ -66,7 +66,7 @@ async function ask(msg, then) {
 function lock() {
   const b = jobs > 0;
   $('busy').classList.toggle('hide', !b); if (!b) $('stop').classList.add('hide');
-  for (const id of ['auto', 'cut', 'join', 'lay', 'autoturn', 'autoone', 'dlplates', 'dlparts']) $(id).disabled = b || !R;
+  for (const id of ['auto', 'cut', 'snap', 'join', 'lay', 'autoturn', 'autoone', 'dlplates', 'dlparts']) $(id).disabled = b || !R;
   $('undo').disabled = b || !R?.canUndo; $('redo').disabled = b || !R?.canRedo; $('reset').disabled = b || !R || (R.pieces.length < 2 && !R.canUndo);
 }
 $('stop').onclick = () => cancel();
@@ -186,7 +186,7 @@ function warn() {
     const big = R.pieces.filter(p => !p.fits);
     if (big.length) w.push(`${big.length === 1 && R.pieces.length === 1 ? 'The model is' : big.map(p => p.label).join(', ') + (big.length > 1 ? ' are' : ' is')} too big for the bed. Cut again, allow more parts, or turn it another way.`);
     if (R.auto?.capped && big.length) w.push('Auto cut stopped at the most parts allowed.');
-    if (R.auto && !R.auto.cuts && !R.auto.stopped && !big.length) w.push(P.goal === 'fit' ? 'It already fits the bed, so nothing was cut.' : 'No cut saves enough support to be worth it.');
+    if (R.auto && !R.auto.cuts && !R.auto.stopped && !big.length) w.push(P.goal === 'fit' ? 'It already fits the bed, so nothing was cut.' : P.hide ? 'No cut saves enough support to be worth it. Try hiding the cuts less, or least support.' : 'No cut saves enough support to be worth it.');
     if (R.missed) w.push(`${many(R.missed, 'joint')} too small for a pin. Glue ${R.missed === 1 ? 'it' : 'them'}, or try a thinner pin.`);
     if (R.info.fix === 'mended') w.push('The mesh had gaps or flipped faces. They were mended.');
     if (R.info.fix === 'rebuilt') w.push('The mesh was too broken to mend, so it was rebuilt. The finest details are softened.');
@@ -197,7 +197,7 @@ function warn() {
 function stats() {
   const now = R.pieces.reduce((s, p) => s + p.sup, 0), i = R.info, pins = R.pins.reduce((s, p) => s + p.n, 0);
   $('mesh').textContent = `${i.dims.map(d => d.toFixed(0)).join(' × ')} mm · ${(i.volume / 1000).toFixed(0)} cm³ · ${i.tris.toLocaleString('en-US')} triangles · ${i.fix === 'none' ? 'closed mesh' : i.fix}`;
-  $('stats').innerHTML = `support in one piece <b>${cm3(R.whole.sup)} cm³</b>` + (R.pieces.length > 1 || R.pieces[0].manual ? ` · now <b>${cm3(now)} cm³</b>` : '') + `<br><b>${many(R.pieces.length, 'part')}</b> on <b>${many(R.plates.length, 'plate')}</b>` + (pins ? ` · <b>${many(pins, 'pin')}</b>` : R.joints.length ? ` · <b>${R.joints.length}</b> bits of filament` : '');
+  $('stats').innerHTML = `support in one piece <b>${cm3(R.whole.sup)} cm³</b>` + (R.pieces.length > 1 || R.pieces[0].manual ? ` · now <b>${cm3(now)} cm³</b>` : '') + `<br><b>${many(R.pieces.length, 'part')}</b> on <b>${many(R.plates.length, 'plate')}</b>` + (pins ? ` · <b>${many(pins, 'pin')}</b>` : R.joints.length ? ` · <b>${R.joints.length}</b> bits of filament` : '') + (R.hidden === null ? '' : ` · cuts <b>${Math.round(R.hidden * 100)}%</b> hidden`);
   $('legend').textContent = view === 'plates' ? 'as printed' : many(R.pieces.length, 'part');
   const tb = $('parts'); tb.textContent = '';
   for (const p of R.pieces) {
@@ -230,7 +230,7 @@ $('parts').onclick = e => { const tr = e.target.closest('tr'); if (tr) choose(+t
 
 /* ---------- the manual cut plane ---------- */
 const AXIS = { z: [0, 0, 1], x: [1, 0, 0], y: [0, 1, 0] };
-let plane = { n0: new V3(0, 0, 1), axis: 'z' };
+let plane = { n0: new V3(0, 0, 1), axis: 'z', at: null };   // at: the spot on the limb to take off, or null to cut right through
 function normal() {
   const n = plane.n0.clone(), u = new V3(...(Math.abs(n.z) < 0.9 ? [0, 0, 1] : [1, 0, 0])).cross(n).normalize(), v = n.clone().cross(u);
   return n.applyAxisAngle(u, $('tilt').value * Math.PI / 180).applyAxisAngle(v, $('swing').value * Math.PI / 180).normalize();
@@ -250,10 +250,13 @@ function aim() {
   blade.position.copy(c).addScaledVector(n, d - c.dot(n)); blade.quaternion.setFromUnitVectors(new V3(0, 0, 1), n); blade.scale.set(s, s, 1); draw();
 }
 function showPlane(on = true) { if (on && view !== 'whole') setView('whole'); blade.visible = on; aim(); }
-$('axis').onclick = e => { const b = e.target.closest('[data-v]'); if (!b || !R) return; plane.n0.set(...AXIS[b.dataset.v]); plane.axis = b.dataset.v; $('tilt').value = $('swing').value = 0; $('pos').value = 50; showPlane(); };
+$('axis').onclick = e => { const b = e.target.closest('[data-v]'); if (!b || !R) return; plane.n0.set(...AXIS[b.dataset.v]); plane.axis = b.dataset.v; plane.at = null; $('tilt').value = $('swing').value = 0; $('pos').value = 50; showPlane(); };
 for (const id of ['pos', 'tilt', 'swing']) $(id).addEventListener('input', () => R && showPlane());
 $('hideplane').onclick = () => showPlane(false);
-$('cut').onclick = () => { if (!blade.visible) { showPlane(); return; } ask({ do: 'cut', ids: [...picked], n: plane.n.toArray(), d: plane.d }, () => { blade.visible = false; picked.clear(); setView('apart', false); }).then(fitIfNew); };
+$('cut').onclick = () => { if (!blade.visible) { showPlane(); return; } ask({ do: 'cut', ids: [...picked], n: plane.n.toArray(), d: plane.d, at: spot() }, () => { blade.visible = false; picked.clear(); setView('apart', false); }).then(fitIfNew); };
+const spot = () => plane.at && $('limb').checked ? plane.at.clone().addScaledVector(plane.n, plane.d - plane.at.dot(plane.n)).toArray() : null;
+function setPlane(n, d) { plane.n0.copy(n); plane.axis = null; $('tilt').value = $('swing').value = 0; const { a, b } = reach(n); if (d <= a || d >= b) return false; $('pos').value = (d - a) / (b - a) * 100; showPlane(); return true; }
+$('snap').onclick = async () => { if (!blade.visible) showPlane(); $('busyt').textContent = 'looking for a hidden spot'; const p = await ask({ do: 'snap', ids: [...picked], n: plane.n.toArray(), d: plane.d, at: spot() }); if (!p?.n) return; if (p.at) plane.at = new V3(...p.at); setPlane(new V3(...p.n), p.d); $('cuthint').textContent = `This cut is ${Math.round(p.hidden * 100)}% hidden.`; };
 let refit = false; const fitIfNew = () => { if (refit) { refit = false; fitView(); } };
 
 /* ---------- pointer: pick a part, move the plane, draw a cut, lay on a face ---------- */
@@ -287,9 +290,10 @@ addEventListener('pointerup', e => {
     line.setAttribute('visibility', 'hidden'); if (!d.moved) return;
     const n = d.ray.cross(rayAt(e).ray.direction).normalize(); setDraw(false);
     if ([n.x, n.y, n.z].sort((a, b) => Math.abs(b) - Math.abs(a))[0] < 0) n.negate();
-    plane.n0.copy(n); plane.axis = null; $('tilt').value = $('swing').value = 0;
-    const { a, b } = reach(n), at = camera.position.dot(n); if (at <= a || at >= b) { message = 'That line misses the model.'; warn(); return; }
-    message = ''; warn(); $('pos').value = (at - a) / (b - a) * 100; showPlane(); return;
+    const c = canvas.getBoundingClientRect(), mid = (a, b, o, l) => ((a + b) / 2 - o) / l * 2 - 1;   // what lies under the middle of the line
+    ray.setFromCamera(new THREE.Vector2(mid(d.x, e.clientX, c.left, c.width), -mid(d.y, e.clientY, c.top, c.height)), camera);
+    const hit = ray.intersectObjects(body.children.filter(m => !picked.size || picked.has(m.userData.id)), false)[0]; plane.at = hit ? hit.point.clone() : null;
+    const ok = setPlane(n, camera.position.dot(n)); message = ok ? '' : 'That line misses the model.'; warn(); return;
   }
   if (d.moved || jobs) return;
   const hit = rayAt(e).intersectObjects(body.children, false)[0];
@@ -309,9 +313,9 @@ seg('joint', JOINTS, () => P.joint, v => { P.joint = v; later(); });
 seg('view', VIEWS, () => view, v => { setView(v); });
 const show_ = () => { sync(); try { history.replaceState(null, '', '#' + new URLSearchParams(P)); } catch (e) {} };
 function setView(v, fit = true) { if (v === view) return; view = v; if (v !== 'whole') { blade.visible = false; setDraw(false); } if (fit) { sync(); arrange(); stats(); fitView(); } else refit = true; }
-const fmt = (k, v, u) => u === 'mm2' ? v.toFixed(2) + ' mm' : u === 'mm' ? v + ' mm' : u === '°' ? v + '°' : v;
+const fmt = (k, v, u) => u === 'mm2' ? v.toFixed(2) + ' mm' : u === 'mm' ? v + ' mm' : u === '°' || u === '%' ? v + u : v;
 const sliders = [...document.querySelectorAll('input[data-k]')];
-for (const s of sliders) s.addEventListener('input', () => { P[s.dataset.k] = +s.value; s.dataset.k === 'max' ? show_() : later(); });
+for (const s of sliders) s.addEventListener('input', () => { P[s.dataset.k] = +s.value; s.dataset.k === 'max' || s.dataset.k === 'hide' ? show_() : later(); });
 function sync() {
   for (const s of sliders) { s.value = P[s.dataset.k]; s.nextElementSibling.textContent = fmt(s.dataset.k, P[s.dataset.k], s.dataset.u); }
   segs.forEach(f => f());

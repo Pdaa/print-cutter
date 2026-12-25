@@ -11,7 +11,7 @@ const box = (x, y, z, w, d, h, flip) => { const v = [[0,0,0],[w,0,0],[w,d,0],[0,
 const sphere = (r, n) => { const o = [], P = (i, j) => { const t = Math.PI * i / n, p = 2 * Math.PI * (j % n) / n; return i === 0 ? [0, 0, r] : i === n ? [0, 0, -r] : [r * Math.sin(t) * Math.cos(p), r * Math.sin(t) * Math.sin(p), r * Math.cos(t)]; }; for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) { const a = P(i, j), b = P(i + 1, j), c = P(i + 1, j + 1), d = P(i, j + 1); if (i < n - 1) o.push(...a, ...b, ...c); if (i) o.push(...a, ...c, ...d); } return o; };
 const volume = ({ verts: v, tris: t }) => { let s = 0; for (let i = 0; i < t.length; i += 3) { const [a, b, c] = [t[i] * 3, t[i + 1] * 3, t[i + 2] * 3]; s += v[a] * (v[b + 1] * v[c + 2] - v[b + 2] * v[c + 1]) - v[a + 1] * (v[b] * v[c + 2] - v[b + 2] * v[c]) + v[a + 2] * (v[b] * v[c + 1] - v[b + 1] * v[c]); } return s / 6; };
 const soupVolume = p => volume({ verts: p, tris: Uint32Array.from({ length: p.length / 3 }, (_, i) => i) });
-const e = await start(), plain = { bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12, joint: 'none', pinD: 6, pinL: 16, play: 0.15 };
+const e = await start(), plain = { bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12, hide: 0, joint: 'none', pinD: 6, pinL: 16, play: 0.15 };
 const open = (pos, settings = {}, more = {}) => e.handle({ do: 'open', positions: Float32Array.from(pos), settings: { ...plain, ...settings }, ...more });
 
 // every part stays closed, on the bed, inside the plate, and clear of its neighbours
@@ -64,7 +64,7 @@ function check(name, r) {
 }
 { // automatic: a sphere is halved, a long bar is cut to fit, one cut can free several parts
   await open(sphere(40, 48)); let r = await e.handle({ do: 'auto' }); check('sphere', r);
-  ok('sphere halved', r.pieces.length === 2 && r.pieces.every(p => p.sup < 300 && near(p.volume, r.info.volume / 2, 0.1)), r.pieces.map(p => p.sup | 0).join());
+  ok('sphere halved', r.pieces.length === 2 && r.pieces.every(p => p.sup < 300 && near(p.volume, r.info.volume / 2, 0.1)), r.pieces.map(p => (p.sup | 0) + ' ' + (p.volume | 0)).join());
   await open(box(0, 0, 0, 700, 30, 30), { goal: 'fit' }); r = await e.handle({ do: 'auto' }); check('bar', r);
   ok('bar fits', r.pieces.every(p => p.fits) && r.pieces.length === 3, r.pieces.length);
   r = await e.handle({ do: 'sample', name: 'table', settings: { ...plain, bw: 180, bd: 180, bh: 180, joint: 'pins' } }); const V = r.info.volume; r = await e.handle({ do: 'auto' }); check('table', r);
@@ -72,6 +72,18 @@ function check(name, r) {
   r = await e.handle({ do: 'sample', name: 'robot', settings: plain }); const before = r.whole.sup; r = await e.handle({ do: 'auto' }); check('robot', r);
   ok('robot support drops', before > 20000 && r.pieces.reduce((s, p) => s + p.sup, 0) < before * 0.1, before);
   r = await e.handle({ do: 'settings', settings: { max: 12, joint: 'filament' } }); ok('filament holes, no printed pins', r.joints.length > 0 && r.pins.length === 0 && r.joints.every(j => j.dia === 1.75)); check('filament', r);
+}
+{ // hidden cuts: one limb at a time, along the creases
+  let r = await e.handle({ do: 'sample', name: 'robot', settings: { ...plain, joint: 'pins' } }); const V = r.info.volume, before = r.whole.sup;
+  r = await e.handle({ do: 'cut', n: [1, 0, 0], d: 45, at: [45, 0, 142] }); check('limb', r);
+  ok('only the arm comes off', r.pieces.length === 2 && Math.min(...r.pieces.map(p => p.volume)) < V * 0.08 && near(r.pieces.reduce((s, p) => s + p.volume, 0), V, 1e-4), r.pieces.map(p => p.volume | 0).join());
+  ok('the arm has a pin', r.joints.length >= 1 && r.missed === 0, r.joints.length);
+  await e.handle({ do: 'reset' });
+  const { plane } = await e.handle({ do: 'snap', n: [1, 0, 0], d: 47, at: [47, 0, 142] }); ok('snap finds the shoulder', plane.hidden > 0.9 && Math.abs(plane.d - 40) < 1.5, JSON.stringify(plane));
+  r = await e.handle({ do: 'auto', settings: { hide: 60 } }); check('hidden', r);
+  ok('robot comes apart at its joints', r.hidden > 0.9 && r.pieces.length >= 4 && r.pieces.reduce((s, p) => s + p.sup, 0) < before * 0.35, `${r.hidden} ${r.pieces.length}`); ok('hidden cuts lose nothing', near(r.pieces.reduce((s, p) => s + p.volume, 0), V, 1e-4));
+  r = await e.handle({ do: 'sample', name: 'table' }); r = await e.handle({ do: 'auto' }); check('hidden table', r); ok('legs part from the top', r.hidden > 0.95 && r.pieces.every(p => p.fits), r.hidden);
+  await e.handle({ do: 'sample', name: 'robot', settings: plain }); await e.handle({ do: 'auto' });
 }
 { // the exported files hold the same parts
   let r = await e.handle({ do: 'settings', settings: { joint: 'pins' } }); const want = r.pieces.reduce((s, p) => s + volume(p), 0) + r.pins.reduce((s, p) => s + p.n * volume(p.mesh), 0);

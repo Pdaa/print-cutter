@@ -1,4 +1,9 @@
 # Changelog
 
+## v1.1.0 — 2026-12-25
+- Auto cut hides its cuts: where parts join, along edges and in sheltered spots. *Hide cuts* sets how much that matters.
+- A cut can take off a single limb and leave the rest of the model whole.
+- Manual cut: *Move to a hidden spot* finds the best hidden place near your plane.
+
 ## v1.0.0 — 2026-12-25
 - First version: opens STL, OBJ and 3MF, mends the mesh, cuts automatically or by hand, turns each part to its best side, adds pins, packs the parts on plates and saves 3MF or STL.
