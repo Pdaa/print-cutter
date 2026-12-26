@@ -1,6 +1,6 @@
 // The geometry behind Print Cutter: repair, analysis, cutting, turning, joints and packing.
 // Works on solids from the Manifold library (vendor/manifold.js). Units are mm, Z is up.
-import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.2.0';
+import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.3.0';
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -248,9 +248,9 @@ export function makeEngine(M, Reducer) {
     let limb = null;
     const near = [1, -1].map(side => { let best = null; for (const p of all) if (p.side === side) { const { verts: v } = meshOf(p.m); let g = 1e30; for (let i = 0; i < v.length; i += 3) if (Math.abs(v[i] * w[0] + v[i + 1] * w[1] + v[i + 2] * w[2] - d) < 0.02) g = Math.min(g, Math.hypot(v[i] - spot.at[0], v[i + 1] - spot.at[1], v[i + 2] - spot.at[2])); if (!best || g < best.g) best = { p, g, v: p.m.volume() }; } return best; });
     limb = spot.side ? near[spot.side > 0 ? 0 : 1].p : (near[0].v < near[1].v ? near[0] : near[1]).p;
-    const rest = parts(man.subtract(limb.m), dust); all.forEach(p => { if (p !== limb) p.m.delete(); });
+    const gap = Math.min(near[0].g, near[1].g), rest = parts(man.subtract(limb.m), dust); all.forEach(p => { if (p !== limb) p.m.delete(); });
     if (!rest.length) { limb.m.delete(); return null; }
-    return [limb, ...rest.map(m => ({ m, side: -limb.side }))];
+    limb.gap = gap; return [limb, ...rest.map(m => ({ m, side: -limb.side }))];
   }
   function split(n, w, d, spot) {
     const all = sever(n.man, w, d, spot, Math.max(0.5, n.man.volume() * 1e-5)); if (!all) return null;
@@ -309,35 +309,37 @@ export function makeEngine(M, Reducer) {
       }
       return Math.max(edge, w ? h / w : 0);
     };
-    // planes that follow the creases: take three points of one, see how much crease lies in their plane
-    const C = E.filter(e => e.h > 0.3), planes = [], tol = Math.max(0.15, sh.diag * 0.0025), sum = C.reduce((t, e) => t + e.L, 0), left = new Set(C);
-    const acc = []; { let t = 0; for (const e of C) acc.push(t += e.L * (e.inner ? 3 : 1)); }
-    const any = () => { const t = rnd() * acc[acc.length - 1]; let a = 0, b = acc.length - 1; while (a < b) { const m = a + b >> 1; if (acc[m] < t) a = m + 1; else b = m; } return C[a]; };
-    for (let round = 0; round < 24 && left.size > 2 && C.length > 2; round++) {
+    // planes that follow the creases: grow each crease along its neighbours for as long as it stays flat
+    const C = E.filter(e => e.h > 0.3).sort((a, b) => b.inner - a.inner || b.L - a.L), planes = [], tol = Math.max(0.2, sh.diag * 0.004), used = new Set(), ends = new Map(), vk = p => p.map(x => Math.round(x * 1e3)).join();
+    for (const e of C) for (const p of [e.p, e.q]) { const k = vk(p); (ends.get(k) || ends.set(k, []).get(k)).push(e); }
+    for (const e of C) e.next = [...new Set([...ends.get(vk(e.p)), ...ends.get(vk(e.q))])].filter(o => o !== e && o.inner === e.inner);
+    for (const e of C) {
+      if (used.has(e) || planes.length > 60) continue;
+      const seen = new Set([e]), ring = [e]; for (let i = 0; i < ring.length && ring.length < 40; i++) for (const o of ring[i].next) if (!seen.has(o)) { seen.add(o); ring.push(o); }
       let best = null;
-      for (let k = 0; k < 160; k++) {
-        const e = any(); if (!left.has(e)) continue;
-        const near = C.length > 60 ? Array.from({ length: 12 }, any).filter(o => o !== e && left.has(o)).sort((a, b) => Math.hypot(a.p[0] - e.p[0], a.p[1] - e.p[1], a.p[2] - e.p[2]) - Math.hypot(b.p[0] - e.p[0], b.p[1] - e.p[1], b.p[2] - e.p[2]))[k % 3] : any(); if (!near) continue;
-        const c = cross(e.dir, add(near.q, mul(e.p, -1))); if (Math.hypot(...c) < 1e-3 * sh.diag) continue;
-        const w = unit(c), d = dot(w, e.p); let got = 0; for (const o of left) if (Math.abs(dot(w, o.p) - d) < tol && Math.abs(dot(w, o.q) - d) < tol) got += o.L * o.h * (o.inner ? 2 : 1);
-        if (!best || got > best.got) best = { w, d, got };
+      for (let i = 1; i < ring.length; i += ring.length > 20 ? 2 : 1) for (const p of [ring[i].p, ring[i].q]) {
+        const c = cross(e.dir, add(p, mul(e.p, -1))); if (Math.hypot(...c) < tol) continue;
+        const w = unit(c), d = dot(w, e.p), off = o => Math.max(Math.abs(dot(w, o.p) - d), Math.abs(dot(w, o.q) - d)), loop = new Set([e]), q = [e]; let got = 0, mean = 0, sum = 0;
+        while (q.length) { const o = q.pop(), f = off(o); got += o.L * o.h * (o.inner ? 2 : 1) * (1 - f / tol / 2); mean += (dot(w, o.p) + dot(w, o.q)) / 2 * o.L; sum += o.L; for (const n of o.next) if (!loop.has(n) && off(n) < tol) { loop.add(n); q.push(n); } }
+        if (!best || got > best.got) best = { w, d: mean / sum, got, loop };
       }
-      if (!best || best.got < sh.diag * 0.05) break;
-      for (const o of [...left]) if (Math.abs(dot(best.w, o.p) - best.d) < tol && Math.abs(dot(best.w, o.q) - best.d) < tol) left.delete(o);
-      planes.push(best);
+      if (!best || best.got < sh.diag * 0.04) continue;
+      best.loop.forEach(o => used.add(o));
+      if (!planes.some(f => Math.abs(dot(f.w, best.w)) > 0.999 && Math.abs(dot(f.w, best.w) * best.d - f.d) < tol / 2)) planes.push({ w: best.w, d: best.d, got: best.got });
     }
-    return { hidden, planes, ref: 4 * Math.cbrt(sh.volume), sum };
+    planes.sort((a, b) => b.got - a.got); planes.length = Math.min(planes.length, 36);
+    return { hidden, planes, ref: 4 * Math.cbrt(sh.volume) };
   }
   const map = () => field ||= survey(root);
   // the outline of the fresh face a cut left on a piece: its length, how much of it shows, its area and one spot on it
-  function seam(sh, w, d) {
+  function seam(sh, w, d, segs) {
     const cap = new Set(), { V, T, N, A } = sh, nv = V.length / 3, F = map(); let area = 0, len = 0, vis = 0, at = null;
     for (let i = 0; i < sh.n; i++) if (Math.abs(N[i * 3] * w[0] + N[i * 3 + 1] * w[1] + N[i * 3 + 2] * w[2]) > 0.999 && [0, 1, 2].every(k => { const a = T[i * 3 + k] * 3; return Math.abs(V[a] * w[0] + V[a + 1] * w[1] + V[a + 2] * w[2] - d) < 0.01; })) { area += A[i]; for (let k = 0; k < 3; k++) cap.add(T[i * 3 + k] * nv + T[i * 3 + (k + 1) % 3]); }
     for (const e of cap) { const b = e % nv, a = (e - b) / nv; if (cap.has(b * nv + a)) continue; const p = [V[a * 3], V[a * 3 + 1], V[a * 3 + 2]], q = [V[b * 3], V[b * 3 + 1], V[b * 3 + 2]], v = add(q, mul(p, -1)), L = Math.hypot(...v); if (L < 1e-6) continue;
-      const k = Math.min(12, Math.ceil(L / (sh.diag * 0.03 + 1))); for (let i = 0; i < k; i++) vis += L / k * (1 - F.hidden(add(p, mul(v, (i + 0.5) / k)), mul(v, 1 / L))); len += L; at ||= p; }
+      const k = Math.min(12, Math.ceil(L / (sh.diag * 0.03 + 1))); for (let i = 0; i < k; i++) vis += L / k * (1 - F.hidden(add(p, mul(v, (i + 0.5) / k)), mul(v, 1 / L))); len += L; at ||= p; segs?.push(...p, ...q); }
     return { area, len, vis, at };
   }
-  const shows = vis => S.hide / 100 * 0.16 * total * vis / map().ref;
+  const shows = vis => S.hide / 100 * 0.128 * total * vis / map().ref;
 
   /* ---------- automatic cutting ---------- */
   function measure(sh, hints) {
@@ -387,7 +389,7 @@ export function makeEngine(M, Reducer) {
     for (const w of [[1, 0, 1], [1, 0, -1], [0, 1, 1], [0, 1, -1], [1, 1, 0], [1, -1, 0]]) sweep(unit(w), 7);
     for (const f of sh.flats) if (f.area > sh.surface * 0.01) { const [a, b] = range(f.n); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.n, d: f.d - snug, step: 0 }, { w: f.n, d: f.d + snug, step: 0 }); }
     if (!base.fits) for (const w of AX) { const [a, b] = range(w), L = b - a; for (const s of [S.bw, S.bd].map(x => x - 2 * MARGIN).concat(S.bh)) if (L > s) list.push({ w, d: a + s - 0.5, step: 0 }, { w, d: b - s + 0.5, step: 0 }); }
-    for (const f of map().planes) { const [a, b] = range(f.w); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.w, d: f.d - snug, step: 0 }, { w: f.w, d: f.d + snug, step: 0 }); }
+    for (const f of map().planes) if (f.got > root.sh.diag * 0.15) { const [a, b] = range(f.w); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.w, d: f.d - snug, step: 0 }, { w: f.w, d: f.d + snug, step: 0 }); }
     const found = [], score = r => { r.gain = base.cost - r.cost; r.score = r.gain - (r.n - 1) * Math.min(0.05, bar()) * total; return r; };
     let best = null;
     const see = c => { for (const r of tryCut(n.lo, sh, c.w, c.d, base.fits ? Math.max(0.05 * total, base.cost - (best ? Math.min(0, best.gain) : 0)) : Infinity)) { score(r); r.step = c.step; found.push(r); if (!best || r.score > best.score) best = r; } };
@@ -447,6 +449,81 @@ export function makeEngine(M, Reducer) {
       const score = vis + 0.12 * len + area / sh.diag + 0.6 * Math.abs(dot(w, c) - e) + 0.03 * sh.diag * (1 - dot(w, w0)); if (len && (!best || score < best.score)) best = { score, n: w, d: e, at: at ? spot : null, hidden: 1 - vis / len }; }
     if (!best) throw new Error('There is nothing to cut there.');
     return { plane: best };
+  }
+
+  /* ---------- picking seams on the model ---------- */
+  // one seam: the plane, a spot on it, and the line it draws on the surface
+  function trace(limb, w, d) {
+    const segs = [], sh = shape(limb.m), q = seam(sh, w, d, segs);
+    if (!q.at || q.len < 1) return null;
+    return { n: w, d, at: q.at, segs: Float32Array.from(segs), hidden: 1 - q.vis / q.len, len: q.len, vis: q.vis, volume: sh.volume, full: sh.volume / (q.area * thick(sh, w) || 1) };
+  }
+  const thick = (sh, w) => { let a = 1e30, b = -1e30; for (let i = 0; i < sh.O.length; i += 3) { const d = sh.O[i] * w[0] + sh.O[i + 1] * w[1] + sh.O[i + 2] * w[2]; if (d < a) a = d; if (d > b) b = d; } return b - a; };
+  const nick = s => s.volume < 0.004 * s.len ** 3 && s.full < 0.5;   // shaves off a corner rather than parting two bodies
+  const dustOf = sh => Math.max(0.5, sh.volume * 1e-5);
+  // the seams the shape itself suggests, along its creases
+  async function natural(progress) {
+    const out = [], size = root.sh.diag, snug = Math.max(0.2, size * 0.0008);
+    for (const l of state.leaves) {
+      const sh = light(l).sh, own = [], planes = map().planes; let i = 0;
+      for (const f of planes) {
+        if (i++ % 8 === 7) { progress(`looking for seams ${Math.round(i / planes.length * 100)}%`); await tick(); }
+        for (const d of [f.d - snug, f.d + snug]) {
+          const all = sever(l.lo, f.w, d, null, dustOf(sh)); if (!all) continue;
+          for (const p of all) { const v = p.m.volume(); if (v > sh.volume * 0.501 || v < total * 2e-4) continue; const s = trace(p, f.w, d); if (s && s.hidden > 0.75 && !nick(s)) own.push({ ...s, id: l.id }); }
+          all.forEach(p => p.m.delete());
+        }
+      }
+      own.sort((a, b) => a.vis + 0.2 * a.len - b.vis - 0.2 * b.len);
+      const near = (a, b) => { let g = 1e30; for (let k = 0; k < b.segs.length; k += 3) g = Math.min(g, Math.hypot(b.segs[k] - a[0], b.segs[k + 1] - a[1], b.segs[k + 2] - a[2])); return g; };
+      const kept = []; for (const s of own) if (!kept.some(k => Math.abs(dot(k.n, s.n)) > 0.9 && near(s.at, k) < size * 0.035)) kept.push(s);
+      out.push(...kept);
+    }
+    return { seams: out };
+  }
+  // the most natural seam through a spot the pointer is on: a nearby crease, or else the shortest way round
+  function seamAt({ id, p, face }) {
+    const l = state.leaves.find(q => q.id === id); if (!l) return { seam: null };
+    const sh = light(l).sh, { V, T } = sh, size = root.sh.diag, snug = Math.max(0.2, size * 0.0008), F = map(), S0 = new Float32Array(V.length / 3);
+    const ring = (w, d) => {   // follows the plane around the surface, starting nearest the spot
+      for (let i = 0, j = 0; i < V.length; i += 3, j++) { const s = V[i] * w[0] + V[i + 1] * w[1] + V[i + 2] * w[2] - d; S0[j] = s || 1e-9; }
+      const next = new Map(), nv = S0.length; let start = null, g = 1e30;
+      const mix = (a, b) => { const t = S0[a] / (S0[a] - S0[b]); return [0, 1, 2].map(k => V[a * 3 + k] + t * (V[b * 3 + k] - V[a * 3 + k])); }, key = (a, b) => a < b ? a * nv + b : b * nv + a;
+      for (let i = 0; i < T.length; i += 3) { let from = null, to = null; for (let e = 0; e < 3; e++) { const a = T[i + e], b = T[i + (e + 1) % 3]; if (S0[a] > 0 && S0[b] < 0) from = [a, b]; else if (S0[a] < 0 && S0[b] > 0) to = [a, b]; } if (!from) continue;
+        const a = mix(...from), b = mix(...to), k = key(...from), m = [0, 1, 2].map(x => (a[x] + b[x]) / 2 - p[x]), ab = add(b, mul(a, -1)), L = dot(ab, ab), t = L ? Math.max(0, Math.min(1, dot(add(p, mul(a, -1)), ab) / L)) : 0, h = Math.hypot(...add(add(a, mul(ab, t)), mul(p, -1)));
+        next.set(k, { to: key(...to), a, b }); if (h < g) { g = h; start = k; } }
+      if (start === null) return null;
+      let len = 0, vis = 0, k = start, n = 0; do { const s = next.get(k); if (!s) return null; const v = add(s.b, mul(s.a, -1)), L = Math.hypot(...v); if (L > 1e-6) { len += L; vis += L * (1 - F.hidden(mul(add(s.a, s.b), 0.5), mul(v, 1 / L))); } k = s.to; } while (k !== start && n++ < 5000);
+      return { w, d, g, len, vis, score: vis + 0.6 * len + 4 * g };
+    };
+    const tries = []; const go = (w, d) => { const r = ring(w, d); if (r && r.len > 1 && r.g < size * 0.05) tries.push(r); return r; };
+    for (const f of F.planes) if (Math.abs(dot(f.w, p) - f.d) < size * 0.03) { go(f.w, f.d - snug); go(f.w, f.d + snug); }
+    for (const w of [...FAN.slice(0, 30), ...AXES.slice(1, 3), AXES[4]]) if (Math.abs(dot(w, face)) < 0.6) go(w, dot(w, p));
+    tries.sort((a, b) => a.score - b.score);
+    for (const t0 of tries.slice(0, 3)) { let t = t0; if (t.g < 1e-3 * size) for (const s of [0.2, 0.1, 0.05]) { const [u, v] = frame(t.w); for (const [a, b] of [[s, 0], [-s, 0], [0, s], [0, -s]]) { const w = unit(add(t.w, add(mul(u, a), mul(v, b)))); if (Math.abs(dot(w, face)) > 0.6) continue; const r = go(w, dot(w, p)); if (r && r.score < t.score) t = r; } } }
+    tries.sort((a, b) => a.score - b.score);
+    let seen = 0, spare = null; for (const t of tries) { if (seen++ > 14) break; const s = one(l, t.w, t.d, p); if (s && !nick(s)) return { seam: s }; spare ||= s; }
+    return { seam: spare };
+  }
+  function one(l, w, d, p) {   // the seam a plane makes on the limb at p
+    const all = sever(l.lo, w, d, { at: p, side: 0 }, dustOf(light(l).sh)); if (!all) return null;
+    const s = trace(all[0], w, d); all.forEach(q => q.m.delete()); return s && { ...s, id: l.id };
+  }
+  function slide({ id, n, d, at }) { const l = state.leaves.find(q => q.id === id); light(l); const w = unit(n); return { seam: one(l, w, d, add(at, mul(w, d - dot(at, w)))) }; }
+  function cutSeams({ list }) {   // every picked seam in one go; each finds the piece it now lies on
+    let leaves = [...state.leaves], done = 0;
+    for (const { id, n, d, at } of list) {
+      const w = unit(n), home = state.leaves.find(l => l.id === id); let best = null;
+      for (const l of leaves) { if (!home || !under(l, home)) continue; const all = sever(light(l).lo, w, d, null, dustOf(l.sh)); if (!all) continue;
+        let g = 1e30; for (const p of all) { const { verts: v } = meshOf(p.m); for (let i = 0; i < v.length; i += 3) if (Math.abs(v[i] * w[0] + v[i + 1] * w[1] + v[i + 2] * w[2] - d) < 0.02) g = Math.min(g, Math.hypot(v[i] - at[0], v[i + 1] - at[1], v[i + 2] - at[2])); p.m.delete(); }
+        if (!best || g < best.g) best = { l, g }; }
+      if (!best || best.g > root.sh.diag * 0.02) continue;
+      const kids = split(best.l, w, d, { at, side: 0 }); if (!kids) continue;
+      leaves.splice(leaves.indexOf(best.l), 1, ...kids); done++;
+    }
+    if (!done) throw new Error('Those seams no longer cross the model.');
+    commit({ leaves, over: state.over });
+    return { cut: done, asked: list.length };
   }
 
   /* ---------- joints ---------- */
@@ -625,6 +702,10 @@ export function makeEngine(M, Reducer) {
       case 'undo': if (past.length) { future.push(state); state = past.pop(); } break;
       case 'redo': if (future.length) { past.push(state); state = future.pop(); } break;
       case 'reset': { const kids = made.filter(n => !n.parent && n !== root); commit({ leaves: kids.length ? kids : [root], over: {} }); break; }
+      case 'seams': return natural(progress);
+      case 'seamat': return seamAt(msg);
+      case 'slide': return slide(msg);
+      case 'cutseams': extra.seamed = cutSeams(msg); break;
       case 'snap': return snap(msg);
       case 'export': return { file: await exportFile(msg) };
       default: throw new Error('unknown request ' + msg.do);

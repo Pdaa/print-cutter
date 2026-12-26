@@ -62,6 +62,8 @@ input[type=range]{width:100%;accent-color:var(--acc)}
 .stats{color:var(--mute);font-size:13px;font-variant-numeric:tabular-nums;line-height:1.7}
 .stats b{color:var(--ink);font-weight:400}
 /* numbers, progress, parts */
+details{margin-top:12px}summary{cursor:pointer;color:var(--mute);min-height:32px;padding:6px 0}summary:focus-visible{outline:2px solid var(--acc)}
+#chosen{margin:8px 0}
 input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;border:1px solid var(--line);padding:6px 8px;min-height:38px;text-shadow:inherit}
 .big{width:100%;margin-top:8px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
@@ -86,7 +88,7 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
 @media(max-width:860px){.stagecol{display:contents}.stagecol>*{order:-1}.stage{position:sticky;top:0;order:-2;aspect-ratio:auto;height:44vh}.app{gap:10px}}
 </style>
 <script type="importmap">
-{ "imports": { "three": "./vendor/three.module.min.js?v=1.2.0" } }
+{ "imports": { "three": "./vendor/three.module.min.js?v=1.3.0" } }
 </script>
 </head>
 <body>
@@ -112,7 +114,16 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
     <p class="note">The steepest overhang that prints without support, measured from vertical.</p>
     <button class="btn dl big" id="auto">Auto cut</button>
   </div>
-  <div class="grp"><h2>Manual cut</h2>
+  <div class="grp"><h2>Seams</h2>
+    <button class="btn rand big" id="pickseams" aria-pressed="false">Select seams</button>
+    <p class="note" id="seamhint"></p>
+    <div id="seambox" class="hide">
+      <div class="seg" id="chosen"></div>
+      <div class="row" id="sliderow"><span>Slide</span><input type="range" id="slide" min="-15" max="15" step="0.1" value="0" aria-label="Slide the seam"><output id="slideo"></output></div>
+      <button class="btn dl big" id="cutseams">Cut seams</button>
+      <div class="two"><button class="btn" id="allseams">Select all</button><button class="btn" id="noseams">Clear</button></div>
+    </div>
+    <details id="planebox"><summary>Cut with a plane instead</summary>
     <div class="seg" id="axis"><button data-v="z">Level</button><button data-v="x">Left-right</button><button data-v="y">Front-back</button><button id="draw" aria-pressed="false">Draw a line</button></div>
     <div class="row"><span>Position</span><input type="range" id="pos" min="0" max="100" step="0.01" value="50" aria-label="Cut position"><output id="poso"></output></div>
     <div class="row"><span>Tilt</span><input type="range" id="tilt" min="-90" max="90" step="1" value="0" aria-label="Cut tilt"><output id="tilto"></output></div>
@@ -121,6 +132,7 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
     <p class="note" id="cuthint"></p>
     <button class="btn big" id="snap">Move to a hidden spot</button>
     <div class="two"><button class="btn rand" id="cut">Cut here</button><button class="btn" id="hideplane">Hide plane</button></div>
+    </details>
   </div>
   <div class="grp"><h2>Joints</h2>
     <div class="seg" id="joint"></div>
@@ -158,8 +170,8 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
   <div class="stats" id="support"></div>
 </section>
 </main>
-<script src="support.js?v=1.2.0" data-app="print-cutter"></script>
-<script src="head.js?v=1.2.0"></script>
-<script type="module" src="app.js?v=1.2.0"></script>
+<script src="support.js?v=1.3.0" data-app="print-cutter"></script>
+<script src="head.js?v=1.3.0"></script>
+<script type="module" src="app.js?v=1.3.0"></script>
 </body>
 </html>

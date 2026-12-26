@@ -80,6 +80,14 @@ function check(name, r) {
   ok('the arm has a pin', r.joints.length >= 1 && r.missed === 0, r.joints.length);
   await e.handle({ do: 'reset' });
   const { plane } = await e.handle({ do: 'snap', n: [1, 0, 0], d: 47, at: [47, 0, 142] }); ok('snap finds the shoulder', plane.hidden > 0.9 && Math.abs(plane.d - 40) < 1.5, JSON.stringify(plane));
+  const { seams } = await e.handle({ do: 'seams' }); ok('natural seams', seams.length >= 5 && seams.every(q => q.hidden > 0.6 && q.segs.length), seams.length);
+  const id = (await e.handle({ do: 'settings' })).pieces[0].id, arm = (await e.handle({ do: 'seamat', id, p: [70, -10, 132], face: [0, -1, 0] })).seam;
+  ok('a seam goes the short way round the arm', arm && near(arm.len, 2 * Math.PI * 10, 0.06) && Math.abs(arm.n[0]) > 0.97, arm && arm.len + ' ' + arm.n);
+  const neck = (await e.handle({ do: 'seamat', id, p: [0, -13, 151.5], face: [0, -1, 0] })).seam; ok('a seam at the neck', neck && neck.hidden > 0.7 && Math.abs(neck.n[2]) > 0.95, neck && neck.hidden + ' ' + neck.n);
+  const moved = (await e.handle({ do: 'slide', id, n: arm.n, d: arm.d + 5, at: arm.at })).seam; ok('slide', moved && near(moved.len, arm.len, 0.03));
+  r = await e.handle({ do: 'cutseams', list: [arm, neck] }); check('seams', r); ok('both seams cut', r.pieces.length === 3 && r.seamed.cut === 2 && near(r.pieces.reduce((s, p) => s + p.volume, 0), V, 1e-4), r.pieces.length);
+  r = await e.handle({ do: 'undo' }); ok('one undo', r.pieces.length === 1);
+  r = await e.handle({ do: 'cutseams', list: seams }); check('all seams', r); ok('all natural seams cut', r.seamed.cut >= seams.length - 1 && near(r.pieces.reduce((s, p) => s + p.volume, 0), V, 1e-3), r.seamed.cut + ' of ' + seams.length); await e.handle({ do: 'undo' });
   r = await e.handle({ do: 'auto', settings: { hide: 60 } }); check('hidden', r);
   ok('robot comes apart at its joints', r.hidden > 0.9 && r.pieces.length >= 4 && r.pieces.reduce((s, p) => s + p.sup, 0) < before * 0.35, `${r.hidden} ${r.pieces.length}`); ok('hidden cuts lose nothing', near(r.pieces.reduce((s, p) => s + p.volume, 0), V, 1e-4));
   r = await e.handle({ do: 'sample', name: 'table' }); r = await e.handle({ do: 'auto' }); check('hidden table', r); ok('legs part from the top', r.hidden > 0.95 && r.pieces.every(p => p.fits), r.hidden);

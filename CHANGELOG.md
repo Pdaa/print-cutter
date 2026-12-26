@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.3.0 — 2026-12-26
+- Select seams: pick right on the model where it should come apart. Natural seams are shown as lines, the seam under the pointer lights up, and all picked seams are cut together. The cutting plane is still there, folded away.
+
 ## v1.2.0 — 2026-12-26
 - Removed the printer and bed size settings. Plates are 256 × 256 × 256 mm. The overhang setting moved to Auto cut.
 

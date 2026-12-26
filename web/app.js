@@ -1,8 +1,8 @@
 // The page: controls, the 3D view and the files. The geometry itself is in engine.js, run by worker.js.
 import * as THREE from 'three';
-import { OrbitControls } from './vendor/OrbitControls.js?v=1.2.0';
+import { OrbitControls } from './vendor/OrbitControls.js?v=1.3.0';
 
-const APP_VERSION = '1.2.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
+const APP_VERSION = '1.3.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
 const $ = id => document.getElementById(id);
 $('ver').textContent = 'v' + APP_VERSION;
 
@@ -30,13 +30,13 @@ const waiting = new Map();
 const engineReady = new Promise((done, failed) => {
   const here = async () => {
     try {
-      const { start } = await import('./start.js?v=1.2.0'), e = await start(); let queue = Promise.resolve();
+      const { start } = await import('./start.js?v=1.3.0'), e = await start(); let queue = Promise.resolve();
       send = (msg, progress) => { const run = queue.then(() => e.handle(msg, progress)); queue = run.catch(() => {}); return run; };
       cancel = () => e.cancel(); done();
     } catch (e) { failed(e); }
   };
   try {
-    const w = new Worker(new URL('./worker.js?v=1.2.0', import.meta.url), { type: 'module' }); let up = false;
+    const w = new Worker(new URL('./worker.js?v=1.3.0', import.meta.url), { type: 'module' }); let up = false;
     w.onerror = () => { if (!up) { up = true; here(); } };
     w.onmessage = ({ data }) => {
       if (data.ready) { up = true; done(); return; }
@@ -50,6 +50,7 @@ const engineReady = new Promise((done, failed) => {
   } catch (e) { here(); }
 });
 let R = null;   // the latest result
+let seaming = false, offered = [], chosen = [];   // the seam tool, further down
 async function ask(msg, then) {
   jobs++; lock();
   try {
@@ -65,8 +66,8 @@ async function ask(msg, then) {
 function lock() {
   const b = jobs > 0;
   $('busy').classList.toggle('hide', !b); if (!b) $('stop').classList.add('hide');
-  for (const id of ['auto', 'cut', 'snap', 'join', 'lay', 'autoturn', 'autoone', 'dlplates', 'dlparts']) $(id).disabled = b || !R;
-  $('undo').disabled = b || !R?.canUndo; $('redo').disabled = b || !R?.canRedo; $('reset').disabled = b || !R || (R.pieces.length < 2 && !R.canUndo);
+  for (const id of ['auto', 'cut', 'snap', 'pickseams', 'cutseams', 'allseams', 'noseams', 'join', 'lay', 'autoturn', 'autoone', 'dlplates', 'dlparts']) $(id).disabled = b || !R;
+  $('undo').disabled = b || !R?.canUndo; $('redo').disabled = b || !R?.canRedo; if (!b) { $('cutseams').disabled = $('noseams').disabled = !chosen.length; $('allseams').disabled = !offered.length; } $('reset').disabled = b || !R || (R.pieces.length < 2 && !R.canUndo);
 }
 $('stop').onclick = () => cancel();
 
@@ -148,13 +149,14 @@ function arrange() {
   paint(); tagAll(); aim(); draw();
 }
 function paint() {
-  const overs = $('over').getAttribute('aria-pressed') === 'true';
+  const overs = seaming || $('over').getAttribute('aria-pressed') === 'true';
   for (const m of body.children) m.material = picked.has(m.userData.id) ? LIT : overs ? DIM : GREENS[m.userData.i % GREENS.length];
 }
 function tagAll() {   // part numbers, kept over the parts by the draw loop
   $('labels').textContent = ''; tags = [];
   const put = (text, at, on) => { const s = document.createElement('span'); s.textContent = text; if (on) s.className = 'on'; $('labels').append(s); tags.push({ s, at }); };
-  if (R.pieces.length > 1 && R.pieces.length < 80) for (const m of body.children) put(R.pieces[m.userData.i].label, m.geometry.boundingBox.getCenter(new V3()).applyMatrix4(m.matrix), picked.has(m.userData.id));
+  if (R.pieces.length > 1 && R.pieces.length < 80 && !seaming) for (const m of body.children) put(R.pieces[m.userData.i].label, m.geometry.boundingBox.getCenter(new V3()).applyMatrix4(m.matrix), picked.has(m.userData.id));
+  if (seaming) chosen.forEach((q, i) => put('S' + (i + 1), new V3(...q.at), q === active));
   if (view === 'plates' && R.plates.length > 1) R.plates.forEach((_, n) => { const [x, y] = slot(n); put('plate ' + (n + 1), new V3(x + R.bed[0] / 2, y - 12, 0)); });
 }
 function fitView() {
@@ -215,8 +217,8 @@ function selection() {
   $('dlplates').textContent = R.plates.length > 1 ? 'Download 3MF plates' : 'Download 3MF';
 }
 function show() {
-  if (drawn !== R) build();
-  sync(); arrange(); stats(); selection(); warn();
+  const fresh = drawn !== R; if (fresh) build();
+  sync(); arrange(); stats(); selection(); warn(); if (fresh && seaming) loadSeams();
   try { history.replaceState(null, '', '#' + new URLSearchParams(P)); } catch (e) {}
 }
 function choose(id, more) {
@@ -248,7 +250,7 @@ function aim() {
   $('poso').textContent = (d - a).toFixed(1) + ' mm';
   blade.position.copy(c).addScaledVector(n, d - c.dot(n)); blade.quaternion.setFromUnitVectors(new V3(0, 0, 1), n); blade.scale.set(s, s, 1); draw();
 }
-function showPlane(on = true) { if (on && view !== 'whole') setView('whole'); blade.visible = on; aim(); }
+function showPlane(on = true) { if (on) setSeaming(false); if (on && view !== 'whole') setView('whole'); blade.visible = on; aim(); }
 $('axis').onclick = e => { const b = e.target.closest('[data-v]'); if (!b || !R) return; plane.n0.set(...AXIS[b.dataset.v]); plane.axis = b.dataset.v; plane.at = null; $('tilt').value = $('swing').value = 0; $('pos').value = 50; showPlane(); };
 for (const id of ['pos', 'tilt', 'swing']) $(id).addEventListener('input', () => R && showPlane());
 $('hideplane').onclick = () => showPlane(false);
@@ -258,12 +260,80 @@ function setPlane(n, d) { plane.n0.copy(n); plane.axis = null; $('tilt').value =
 $('snap').onclick = async () => { if (!blade.visible) showPlane(); $('busyt').textContent = 'looking for a hidden spot'; const p = await ask({ do: 'snap', ids: [...picked], n: plane.n.toArray(), d: plane.d, at: spot() }); if (!p?.n) return; if (p.at) plane.at = new V3(...p.at); setPlane(new V3(...p.n), p.d); $('cuthint').textContent = `This cut is ${Math.round(p.hidden * 100)}% hidden.`; };
 let refit = false; const fitIfNew = () => { if (refit) { refit = false; fitView(); } };
 
+/* ---------- picking seams on the model ---------- */
+// dim lines are the seams the shape suggests; the one under the pointer lights up, and a click keeps it
+let active = null, hover = null, asking = false, wanted = null, turnNo = 0;
+const lines = new THREE.Group(), LINE = { offer: [0x39ff6a, 0.0016], hover: [0xf4fff7, 0.0042], chosen: [0xf4fff7, 0.0032] }; scene.add(lines);
+const rod = new THREE.CylinderGeometry(1, 1, 1, 6, 1).rotateX(Math.PI / 2);
+function lineOf(q, kind) {
+  const [color, k] = LINE[kind], n = q.segs.length / 6, r = Math.hypot(...R.info.dims) * k, M = new THREE.Matrix4(), a = new V3(), b = new V3(), g = new THREE.Group();
+  for (const [depthTest, opacity] of [[true, 1], [false, kind === 'offer' ? 0.12 : 0.3]]) {
+    const m = new THREE.InstancedMesh(rod, new THREE.MeshBasicMaterial({ color, transparent: opacity < 1, opacity, depthTest }), n); m.frustumCulled = false; m.renderOrder = depthTest ? 1 : 2;
+    for (let i = 0; i < n; i++) { a.fromArray(q.segs, i * 6); b.fromArray(q.segs, i * 6 + 3); const v = b.clone().sub(a), L = v.length(); M.compose(a.clone().add(b).multiplyScalar(0.5), new THREE.Quaternion().setFromUnitVectors(new V3(0, 0, 1), L ? v.divideScalar(L) : new V3(0, 0, 1)), new V3(r, r, L + r)); m.setMatrixAt(i, M); }
+    g.add(m);
+  }
+  return g;
+}
+function drawSeams() {
+  for (const g of [...lines.children]) { lines.remove(g); g.children.forEach(m => { m.material.dispose(); m.dispose(); }); }
+  if (seaming && R) { for (const q of offered) if (!chosen.includes(q) && q !== hover) lines.add(lineOf(q, 'offer')); for (const q of chosen) lines.add(lineOf(q, q === hover ? 'hover' : 'chosen')); if (hover && !chosen.includes(hover)) lines.add(lineOf(hover, 'hover')); }
+  draw();
+}
+function seamPanel() {
+  $('pickseams').setAttribute('aria-pressed', seaming); $('pickseams').textContent = seaming ? 'Done selecting' : 'Select seams'; $('seambox').classList.toggle('hide', !seaming);
+  $('seamhint').textContent = !seaming ? 'Pick right on the model where it should come apart.' : hover ? `${chosen.includes(hover) ? 'Click to take this seam away.' : 'Click to keep this seam.'} ${Math.round(hover.hidden * 100)}% hidden.` : 'Thin lines are natural seams. Point anywhere to see a seam, click to keep it. Drag to turn the view.';
+  $('chosen').textContent = ''; chosen.forEach((q, i) => { const b = document.createElement('button'); b.textContent = `S${i + 1} · ${Math.round(q.hidden * 100)}%`; b.title = 'Share of this seam that is hidden'; b.setAttribute('aria-pressed', q === active); b.onclick = () => { active = q; seamPanel(); tagAll(); draw(); }; $('chosen').append(b); });
+  $('sliderow').classList.toggle('hide', !active); if (active) { $('slide').value = active.moved || 0; $('slideo').textContent = (active.moved || 0).toFixed(1) + ' mm'; }
+  $('cutseams').textContent = chosen.length ? `Cut ${many(chosen.length, 'seam')}` : 'Cut seams'; if (!jobs) { $('cutseams').disabled = $('noseams').disabled = !chosen.length; $('allseams').disabled = !offered.length; }
+}
+function setSeaming(on) {
+  if (on === seaming || (on && !R)) return;
+  seaming = on; hover = active = null; chosen = []; offered = []; turnNo++;
+  if (on) { blade.visible = false; setDraw(false); setLay(false); picked.clear(); if (view !== 'whole') setView('whole'); loadSeams(); }
+  $('stage').classList.toggle('aim', on); paint(); if (R) tagAll(); selection(); aim(); seamPanel(); drawSeams();
+}
+async function loadSeams() {
+  offered = []; chosen = []; hover = active = null; const no = ++turnNo; seamPanel(); drawSeams();
+  jobs++; lock(); $('busyt').textContent = 'looking for seams';
+  try { const r = await send({ do: 'seams' }, t => { $('busyt').textContent = t; }); if (no === turnNo && seaming) offered = r.seams; } catch (e) { message = e.message; warn(); }
+  jobs--; lock(); seamPanel(); drawSeams();
+}
+function nearSeam(p, id) {   // a line already on the model, close to the pointer
+  let best = null; const reachPx = camera.position.distanceTo(p) * Math.tan(camera.fov * Math.PI / 360) * 2 / canvas.clientHeight * 13, a = new V3(), b = new V3(), c = new V3(), l = new THREE.Line3();
+  for (const q of new Set([...chosen, ...offered])) { if (q.id !== id) continue; for (let i = 0; i < q.segs.length; i += 6) { l.set(a.fromArray(q.segs, i), b.fromArray(q.segs, i + 3)); const g = l.closestPointToPoint(p, true, c).distanceTo(p); if (g < reachPx && (!best || g < best.g)) best = { q, g }; } }
+  return best?.q || null;
+}
+function setHover(q) { if (q === hover) return; hover = q; seamPanel(); drawSeams(); }
+function pointAt(e) { const h = rayAt(e).intersectObjects(body.children, false)[0]; return h && { p: h.point.clone(), id: h.object.userData.id, face: h.face.normal.toArray() }; }
+async function seamUnder(t) {   // only the latest place matters while the pointer moves
+  if (asking) { wanted = t; return; } asking = true; const no = turnNo;
+  try { const { seam } = await send({ do: 'seamat', id: t.id, p: t.p.toArray(), face: t.face }, () => {}); if (no === turnNo && seaming && !wanted) { setHover(seam); if (t.keep) keep(seam); } } catch (e) {}
+  asking = false; if (wanted) { const w = wanted; wanted = null; seamUnder(w); }
+}
+function keep(q) {
+  if (!q) return;
+  if (chosen.includes(q)) { chosen.splice(chosen.indexOf(q), 1); if (active === q) active = chosen.at(-1) || null; } else { chosen.push(q); active = q; }
+  seamPanel(); tagAll(); drawSeams();
+}
+function hoverSeam(e) { const t = pointAt(e); if (!t) { wanted = null; setHover(null); return; } const q = nearSeam(t.p, t.id); if (q) { wanted = null; setHover(q); } else seamUnder(t); }
+function clickSeam(e) { const t = pointAt(e); if (!t || jobs) return; const q = nearSeam(t.p, t.id); if (q) { setHover(q); keep(q); } else seamUnder({ ...t, keep: true }); }
+$('pickseams').onclick = () => setSeaming(!seaming);
+$('allseams').onclick = () => { for (const q of offered) if (!chosen.includes(q)) chosen.push(q); active = chosen.at(-1) || null; seamPanel(); tagAll(); drawSeams(); };
+$('noseams').onclick = () => { chosen = []; active = null; seamPanel(); tagAll(); drawSeams(); };
+$('cutseams').onclick = () => { const list = chosen.map(({ id, n, d, at }) => ({ id, n, d, at })); if (!list.length) return; const p = ask({ do: 'cutseams', list }, () => { setSeaming(false); picked.clear(); setView('apart', false); }); p.then(r => { fitIfNew(); if (r?.seamed && r.seamed.cut < r.seamed.asked) { message = `${r.seamed.cut} of ${r.seamed.asked} seams were cut. The others no longer crossed a part.`; warn(); } }); };
+let sliding = false;
+$('slide').addEventListener('input', async () => {   // moves the last seam along the limb
+  const q = active; if (!q) return; q.moved = +$('slide').value; $('slideo').textContent = q.moved.toFixed(1) + ' mm'; if (sliding) return; sliding = true;
+  let at; do { at = q.moved; q.d0 ??= q.d; q.at0 ??= q.at; const r = await send({ do: 'slide', id: q.id, n: q.n, d: q.d0 + at, at: q.at0 }, () => {}).catch(() => null); if (r?.seam) { const { d, at: a, segs, hidden } = r.seam; Object.assign(q, { d, at: a, segs, hidden }); } } while (at !== q.moved);
+  sliding = false; seamPanel(); tagAll(); drawSeams();
+});
+
 /* ---------- pointer: pick a part, move the plane, draw a cut, lay on a face ---------- */
 let drawing = false, laying = false, down = null;
 const ray = new THREE.Raycaster(), rayAt = e => { const r = canvas.getBoundingClientRect(); ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2), camera); return ray; };
 const setDraw = on => { drawing = on; $('draw').setAttribute('aria-pressed', on); $('stage').classList.toggle('aim', on || laying); controls.enabled = !on; };
 const setLay = on => { laying = on; $('lay').setAttribute('aria-pressed', on); $('stage').classList.toggle('aim', on || drawing); if (on) message = 'Click the face that should lie on the bed.'; else if (message.startsWith('Click the face')) message = ''; warn(); };
-$('draw').onclick = () => { if (!R) return; if (!drawing && view !== 'whole') setView('whole'); setLay(false); setDraw(!drawing); };
+$('draw').onclick = () => { if (!R) return; setSeaming(false); if (!drawing && view !== 'whole') setView('whole'); setLay(false); setDraw(!drawing); };
 $('lay').onclick = () => setLay(!laying);
 const line = $('drawn').querySelector('line');
 canvas.addEventListener('pointerdown', e => {
@@ -275,7 +345,9 @@ canvas.addEventListener('pointerdown', e => {
     if (at && !part) { const c = at.point, q = c.clone().add(plane.n).project(camera), o = c.clone().project(camera), r = canvas.getBoundingClientRect(); down.grab = { x: (q.x - o.x) * r.width / 2, y: (o.y - q.y) * r.height / 2, d: plane.d }; controls.enabled = false; canvas.setPointerCapture(e.pointerId); }
   }
 }, true);
+canvas.addEventListener('pointerleave', () => { if (seaming) { wanted = null; setHover(null); } });
 canvas.addEventListener('pointermove', e => {
+  if (seaming && !down && !jobs && e.pointerType !== 'touch') hoverSeam(e);
   if (!down) return;
   if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > 4) down.moved = true;
   if (drawing) { const r = canvas.getBoundingClientRect(); line.setAttribute('x2', e.clientX - r.left); line.setAttribute('y2', e.clientY - r.top); }
@@ -295,6 +367,7 @@ addEventListener('pointerup', e => {
     const ok = setPlane(n, camera.position.dot(n)); message = ok ? '' : 'That line misses the model.'; warn(); return;
   }
   if (d.moved || jobs) return;
+  if (seaming) { clickSeam(e); return; }
   const hit = rayAt(e).intersectObjects(body.children, false)[0];
   if (laying) { if (hit && picked.has(hit.object.userData.id)) { const id = hit.object.userData.id, n = hit.face.normal.toArray(); setLay(false); ask({ do: 'turn', id, down: n }, () => setView('plates', false)).then(fitIfNew); } return; }
   if (hit) choose(hit.object.userData.id, e.shiftKey); else if (picked.size) choose(null);
@@ -310,7 +383,7 @@ seg('goal', GOALS, () => P.goal, v => { P.goal = v; show_(); });
 seg('joint', JOINTS, () => P.joint, v => { P.joint = v; later(); });
 seg('view', VIEWS, () => view, v => { setView(v); });
 const show_ = () => { sync(); try { history.replaceState(null, '', '#' + new URLSearchParams(P)); } catch (e) {} };
-function setView(v, fit = true) { if (v === view) return; view = v; if (v !== 'whole') { blade.visible = false; setDraw(false); } if (fit) { sync(); arrange(); stats(); fitView(); } else refit = true; }
+function setView(v, fit = true) { if (v === view) return; view = v; if (v !== 'whole') setSeaming(false); if (v !== 'whole') { blade.visible = false; setDraw(false); } if (fit) { sync(); arrange(); stats(); fitView(); } else refit = true; }
 const fmt = (k, v, u) => u === 'mm2' ? v.toFixed(2) + ' mm' : u === 'mm' ? v + ' mm' : u === '°' || u === '%' ? v + u : v;
 const sliders = [...document.querySelectorAll('input[data-k]')];
 for (const s of sliders) s.addEventListener('input', () => { P[s.dataset.k] = +s.value; s.dataset.k === 'max' || s.dataset.k === 'hide' ? show_() : later(); });
@@ -331,14 +404,14 @@ $('join').onclick = () => ask({ do: 'join', id: [...picked][0] });
 $('autoturn').onclick = () => ask({ do: 'turn', id: [...picked][0], down: null });
 for (const k of ['undo', 'redo', 'reset']) $(k).onclick = () => ask({ do: k });
 addEventListener('keydown', e => {
-  if (e.key === 'Escape') { setDraw(false); setLay(false); blade.visible = false; aim(); }
+  if (e.key === 'Escape') { setSeaming(false); setDraw(false); setLay(false); blade.visible = false; aim(); }
   if (e.target.matches('input[type=number]')) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); $(e.shiftKey ? 'redo' : 'undo').click(); }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') { e.preventDefault(); $('redo').click(); }
 });
 
 /* ---------- files ---------- */
-function fresh(r) { picked.clear(); view = 'whole'; blade.visible = false; setDraw(false); setLay(false); $('height').value = +r.info.dims[2].toFixed(1); }
+function fresh(r) { setSeaming(false); picked.clear(); view = 'whole'; blade.visible = false; setDraw(false); setLay(false); $('height').value = +r.info.dims[2].toFixed(1); }
 function sample() {
   fileName = null; height = 0; $('fname').textContent = 'or drop a file here';
   if (P.demo !== 'face') return ask({ do: 'sample', name: P.demo, up: P.up }, fresh).then(fitView);
@@ -371,7 +444,7 @@ const base = () => (fileName || P.demo).replace(/\.[^.]+$/, '').replace(/[^\w-]+
 for (const [id, kind] of [['dlplates', 'plates'], ['dlparts', 'parts']]) $(id).onclick = async () => { const f = await ask({ do: 'export', kind, base: base() }); if (f?.data) save(f); };
 $('link').onclick = async () => { try { await navigator.clipboard.writeText(location.href); $('link').textContent = 'Copied (settings only)'; } catch (e) { $('link').textContent = 'Copy from the address bar'; } setTimeout(() => { $('link').textContent = 'Copy link'; }, 1600); };
 
-sync(); lock(); $('selbar').classList.add('hide');
+sync(); lock(); seamPanel(); $('selbar').classList.add('hide');
 engineReady.catch(() => { message = 'The 3D engine could not start in this browser. Try a current Chrome, Edge, Firefox or Safari.'; warn(); });
 sample();
-window.__cut = { get R() { return R; }, get P() { return P; }, get jobs() { return jobs; }, plane, camera, body };
+window.__cut = { get R() { return R; }, get P() { return P; }, get jobs() { return jobs; }, plane, camera, body, get seams() { return { offered, chosen, hover, asking }; } };
