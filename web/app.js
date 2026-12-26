@@ -1,20 +1,19 @@
 // The page: controls, the 3D view and the files. The geometry itself is in engine.js, run by worker.js.
 import * as THREE from 'three';
-import { OrbitControls } from './vendor/OrbitControls.js?v=1.1.0';
+import { OrbitControls } from './vendor/OrbitControls.js?v=1.2.0';
 
-const APP_VERSION = '1.1.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
+const APP_VERSION = '1.2.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
 const $ = id => document.getElementById(id);
 $('ver').textContent = 'v' + APP_VERSION;
 
 /* ---------- settings + URL ---------- */
-const PRINTERS = { 'A1 / P1 / X1': [256, 256, 256], 'A1 mini': [180, 180, 180], 'Prusa MK4': [250, 210, 220], 'Ender 3': [220, 220, 250] };
-const GOALS = { fit: 'fit the bed', balanced: 'balanced', least: 'least support' };
-const GOALHINT = { fit: 'Cuts only what is too big for the printer.', balanced: 'Also cuts where it saves a good deal of support.', least: 'Cuts wherever it saves support, for more and smaller parts.' };
+const GOALS = { fit: 'fit only', balanced: 'balanced', least: 'least support' };
+const GOALHINT = { fit: 'Cuts only what is too big for a 256 mm print plate.', balanced: 'Also cuts where it saves a good deal of support.', least: 'Cuts wherever it saves support, for more and smaller parts.' };
 const JOINTS = { pins: 'printed pins', filament: 'filament', none: 'none' };
 const JOINTHINT = { pins: 'Holes on both sides of each cut, and loose pins to print with the parts.', filament: 'Small holes for 16 mm bits of 1.75 mm filament.', none: 'Flat faces, just for glue.' };
 const DEMOS = ['robot', 'table', 'face'];
-const DEFAULTS = { demo: 'robot', up: 'z', bw: 256, bd: 256, bh: 256, overhang: 45, goal: 'balanced', max: 12, hide: 60, joint: 'pins', pinD: 6, pinL: 16, play: 0.15 };
-const ENGINE = ['bw', 'bd', 'bh', 'overhang', 'goal', 'max', 'hide', 'joint', 'pinD', 'pinL', 'play'];
+const DEFAULTS = { demo: 'robot', up: 'z', overhang: 45, goal: 'balanced', max: 12, hide: 60, joint: 'pins', pinD: 6, pinL: 16, play: 0.15 };
+const ENGINE = ['overhang', 'goal', 'max', 'hide', 'joint', 'pinD', 'pinL', 'play'];
 const P = { ...DEFAULTS };
 {
   const q = new URLSearchParams(location.hash.slice(1)), lists = { demo: DEMOS, up: ['x', 'y', 'z'], goal: Object.keys(GOALS), joint: Object.keys(JOINTS) };
@@ -31,13 +30,13 @@ const waiting = new Map();
 const engineReady = new Promise((done, failed) => {
   const here = async () => {
     try {
-      const { start } = await import('./start.js?v=1.1.0'), e = await start(); let queue = Promise.resolve();
+      const { start } = await import('./start.js?v=1.2.0'), e = await start(); let queue = Promise.resolve();
       send = (msg, progress) => { const run = queue.then(() => e.handle(msg, progress)); queue = run.catch(() => {}); return run; };
       cancel = () => e.cancel(); done();
     } catch (e) { failed(e); }
   };
   try {
-    const w = new Worker(new URL('./worker.js?v=1.1.0', import.meta.url), { type: 'module' }); let up = false;
+    const w = new Worker(new URL('./worker.js?v=1.2.0', import.meta.url), { type: 'module' }); let up = false;
     w.onerror = () => { if (!up) { up = true; here(); } };
     w.onmessage = ({ data }) => {
       if (data.ready) { up = true; done(); return; }
@@ -184,9 +183,9 @@ function warn() {
   const w = message ? [message] : [];
   if (R) {
     const big = R.pieces.filter(p => !p.fits);
-    if (big.length) w.push(`${big.length === 1 && R.pieces.length === 1 ? 'The model is' : big.map(p => p.label).join(', ') + (big.length > 1 ? ' are' : ' is')} too big for the bed. Cut again, allow more parts, or turn it another way.`);
+    if (big.length) w.push(`${big.length === 1 && R.pieces.length === 1 ? 'The model is' : big.map(p => p.label).join(', ') + (big.length > 1 ? ' are' : ' is')} too big for a 256 mm plate. Cut again, allow more parts, or turn it another way.`);
     if (R.auto?.capped && big.length) w.push('Auto cut stopped at the most parts allowed.');
-    if (R.auto && !R.auto.cuts && !R.auto.stopped && !big.length) w.push(P.goal === 'fit' ? 'It already fits the bed, so nothing was cut.' : P.hide ? 'No cut saves enough support to be worth it. Try hiding the cuts less, or least support.' : 'No cut saves enough support to be worth it.');
+    if (R.auto && !R.auto.cuts && !R.auto.stopped && !big.length) w.push(P.goal === 'fit' ? 'It already fits the plate, so nothing was cut.' : P.hide ? 'No cut saves enough support to be worth it. Try hiding the cuts less, or least support.' : 'No cut saves enough support to be worth it.');
     if (R.missed) w.push(`${many(R.missed, 'joint')} too small for a pin. Glue ${R.missed === 1 ? 'it' : 'them'}, or try a thinner pin.`);
     if (R.info.fix === 'mended') w.push('The mesh had gaps or flipped faces. They were mended.');
     if (R.info.fix === 'rebuilt') w.push('The mesh was too broken to mend, so it was rebuilt. The finest details are softened.');
@@ -307,7 +306,6 @@ const segs = []; let fileName = null, fileBuf = null, height = 0, timer = 0;
 const later = () => { sync(); clearTimeout(timer); timer = setTimeout(() => R && ask({ do: 'settings' }), 250); };
 seg('demos', Object.fromEntries(DEMOS.map(d => [d, d])), () => fileName ? '' : P.demo, d => { P.demo = d; P.up = 'z'; sample(); });
 seg('up', { z: 'Z', y: 'Y', x: 'X' }, () => P.up, v => { P.up = v; height = 0; ask({ do: 'setup', up: v, height: 0 }, fresh).then(fitView); });
-seg('presets', Object.fromEntries(Object.keys(PRINTERS).map(k => [k, k])), () => Object.keys(PRINTERS).find(k => PRINTERS[k].every((x, i) => x === P[['bw', 'bd', 'bh'][i]])), k => { [P.bw, P.bd, P.bh] = PRINTERS[k]; later(); });
 seg('goal', GOALS, () => P.goal, v => { P.goal = v; show_(); });
 seg('joint', JOINTS, () => P.joint, v => { P.joint = v; later(); });
 seg('view', VIEWS, () => view, v => { setView(v); });

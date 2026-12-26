@@ -1,6 +1,6 @@
 {
   "name": "print-cutter",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "description": "Cut a 3D model into parts that fit the printer and need little or no support, turned the right way up and packed on plates, in the browser.",

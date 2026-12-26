@@ -1,6 +1,6 @@
 // The geometry behind Print Cutter: repair, analysis, cutting, turning, joints and packing.
 // Works on solids from the Manifold library (vendor/manifold.js). Units are mm, Z is up.
-import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.1.0';
+import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.2.0';
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];

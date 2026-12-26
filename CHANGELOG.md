@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.2.0 — 2026-12-26
+- Removed the printer and bed size settings. Plates are 256 × 256 × 256 mm. The overhang setting moved to Auto cut.
+
 ## v1.1.0 — 2026-12-25
 - Auto cut hides its cuts: where parts join, along edges and in sheltered spots. *Hide cuts* sets how much that matters.
 - A cut can take off a single limb and leave the rest of the model whole.

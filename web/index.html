@@ -86,7 +86,7 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
 @media(max-width:860px){.stagecol{display:contents}.stagecol>*{order:-1}.stage{position:sticky;top:0;order:-2;aspect-ratio:auto;height:44vh}.app{gap:10px}}
 </style>
 <script type="importmap">
-{ "imports": { "three": "./vendor/three.module.min.js?v=1.1.0" } }
+{ "imports": { "three": "./vendor/three.module.min.js?v=1.2.0" } }
 </script>
 </head>
 <body>
@@ -102,20 +102,14 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
     <div class="row"><label for="height">Height</label><input type="number" id="height" min="1" max="5000" step="1"><output>mm</output></div>
     <p class="note" id="mesh"></p>
   </div>
-  <div class="grp"><h2>Printer</h2>
-    <div class="seg" id="presets"></div>
-    <div class="row"><span>Bed width</span><input type="range" data-k="bw" min="80" max="600" step="1" data-u="mm" aria-label="Bed width"><output></output></div>
-    <div class="row"><span>Bed depth</span><input type="range" data-k="bd" min="80" max="600" step="1" data-u="mm" aria-label="Bed depth"><output></output></div>
-    <div class="row"><span>Height</span><input type="range" data-k="bh" min="80" max="600" step="1" data-u="mm" aria-label="Print height"><output></output></div>
-    <div class="row"><span>Overhang</span><input type="range" data-k="overhang" min="30" max="75" step="1" data-u="°" aria-label="Steepest overhang without support"><output></output></div>
-    <p class="note">The steepest overhang your printer manages without support, measured from vertical.</p>
-  </div>
   <div class="grp"><h2>Auto cut</h2>
     <div class="seg" id="goal"></div>
     <p class="note" id="goalhint"></p>
     <div class="row"><span>Max parts</span><input type="range" data-k="max" min="2" max="40" step="1" aria-label="Most parts"><output></output></div>
     <div class="row"><span>Hide cuts</span><input type="range" data-k="hide" min="0" max="100" step="5" data-u="%" aria-label="How much to hide the cuts"><output></output></div>
     <p class="note">Puts cuts where parts join, along edges and in sheltered spots, even if that leaves a little more support.</p>
+    <div class="row"><span>Overhang</span><input type="range" data-k="overhang" min="30" max="75" step="1" data-u="°" aria-label="Steepest overhang without support"><output></output></div>
+    <p class="note">The steepest overhang that prints without support, measured from vertical.</p>
     <button class="btn dl big" id="auto">Auto cut</button>
   </div>
   <div class="grp"><h2>Manual cut</h2>
@@ -164,8 +158,8 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
   <div class="stats" id="support"></div>
 </section>
 </main>
-<script src="support.js?v=1.1.0" data-app="print-cutter"></script>
-<script src="head.js?v=1.1.0"></script>
-<script type="module" src="app.js?v=1.1.0"></script>
+<script src="support.js?v=1.2.0" data-app="print-cutter"></script>
+<script src="head.js?v=1.2.0"></script>
+<script type="module" src="app.js?v=1.2.0"></script>
 </body>
 </html>
