@@ -88,7 +88,7 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
 @media(max-width:860px){.stagecol{display:contents}.stagecol>*{order:-1}.stage{position:sticky;top:0;order:-2;aspect-ratio:auto;height:44vh}.app{gap:10px}}
 </style>
 <script type="importmap">
-{ "imports": { "three": "./vendor/three.module.min.js?v=1.4.0" } }
+{ "imports": { "three": "./vendor/three.module.min.js?v=1.5.0" } }
 </script>
 </head>
 <body>
@@ -118,6 +118,7 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
     <div class="two"><button class="btn rand" id="pickseams" aria-pressed="false">Select seams</button><button class="btn rand" id="autoseams">Auto seams</button></div>
     <p class="note" id="seamhint"></p>
     <div id="seambox" class="hide">
+      <div class="row"><span>How many</span><input type="range" id="count" min="0" max="30" step="1" value="0" aria-label="How many seams"><output id="counto">0</output></div>
       <div class="seg" id="chosen"></div>
       <div class="row" id="sliderow"><span>Slide</span><input type="range" id="slide" min="-15" max="15" step="0.1" value="0" aria-label="Slide the seam"><output id="slideo"></output></div>
       <button class="btn dl big" id="cutseams">Cut seams</button>
@@ -170,8 +171,8 @@ input[type=number]{font:inherit;width:100%;color:var(--ink);background:#000;bord
   <div class="stats" id="support"></div>
 </section>
 </main>
-<script src="support.js?v=1.4.0" data-app="print-cutter"></script>
-<script src="head.js?v=1.4.0"></script>
-<script type="module" src="app.js?v=1.4.0"></script>
+<script src="support.js?v=1.5.0" data-app="print-cutter"></script>
+<script src="head.js?v=1.5.0"></script>
+<script type="module" src="app.js?v=1.5.0"></script>
 </body>
 </html>

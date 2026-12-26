@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.5.0 — 2026-12-26
+- *How many*: a slider for the number of seams, from none to 30.
+
 ## v1.4.0 — 2026-12-26
 - Auto seams: picks the best seams and shows them on the model, so you can change them before cutting.
 

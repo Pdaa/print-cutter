@@ -1,6 +1,6 @@
 // The geometry behind Print Cutter: repair, analysis, cutting, turning, joints and packing.
 // Works on solids from the Manifold library (vendor/manifold.js). Units are mm, Z is up.
-import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.4.0';
+import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.5.0';
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -358,7 +358,7 @@ export function makeEngine(M, Reducer) {
       const least = Math.min(...list.map(p => p.sh.volume)), tiny = list.filter(p => p.sh.volume < total * 0.002).length;
       let c = fixed + tiny * 0.05 * total + 0.08 * total * Math.max(0, 1 - least / (0.12 * sh.volume)) * (list.length > 2 ? 0.5 : sm.vis < 0.5 * sm.len ? 0.15 : 1) + 0.01 * total * (1 - 2 * least / sh.volume);
       for (const p of list) c += value(p);
-      out.push({ cost: c, n: list.length, w, d, spot, vis: sm.vis, len: sm.len });
+      out.push({ cost: c, n: list.length, w, d, spot, least, vis: sm.vis, len: sm.len });
     };
     const up = all.filter(p => p.side > 0); judge(all, up.reduce((t, p) => ({ vis: t.vis + p.seam.vis, len: t.len + p.seam.len, area: t.area + p.seam.area }), { vis: 0, len: 0, area: 0 }), null);
     if (all.length > 2) for (const p of all) {
@@ -380,7 +380,7 @@ export function makeEngine(M, Reducer) {
     const a = by(v), b = by(cross(a, [0.3, 0.8, 0.5]), a); return [a, b, cross(a, b)];
   }
   const tick = () => new Promise(r => setTimeout(r));
-  async function bestCut(n, onStep) {
+  async function bestCut(n, onStep, force = false) {   // force: a cut is wanted, so find the best even split, worth it or not
     const sh = light(n).sh, base = measure(sh, []), list = [], snug = Math.max(0.2, sh.diag * 0.0008), AX = [[0, 0, 1], [1, 0, 0], [0, 1, 0]];
     const range = w => { let a = 1e30, b = -1e30; for (let i = 0; i < sh.V.length; i += 3) { const d = sh.V[i] * w[0] + sh.V[i + 1] * w[1] + sh.V[i + 2] * w[2]; if (d < a) a = d; if (d > b) b = d; } return [a, b]; };
     const sweep = (w, k) => { const [a, b] = range(w); for (let i = 1; i < k; i++) list.push({ w, d: a + (b - a) * i / k, step: (b - a) / k }); };
@@ -390,9 +390,9 @@ export function makeEngine(M, Reducer) {
     for (const f of sh.flats) if (f.area > sh.surface * 0.01) { const [a, b] = range(f.n); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.n, d: f.d - snug, step: 0 }, { w: f.n, d: f.d + snug, step: 0 }); }
     if (!base.fits) for (const w of AX) { const [a, b] = range(w), L = b - a; for (const s of [S.bw, S.bd].map(x => x - 2 * MARGIN).concat(S.bh)) if (L > s) list.push({ w, d: a + s - 0.5, step: 0 }, { w, d: b - s + 0.5, step: 0 }); }
     for (const f of map().planes) if (f.got > root.sh.diag * 0.15) { const [a, b] = range(f.w); if (f.d - a > sh.diag * 0.01 && b - f.d > sh.diag * 0.01) list.push({ w: f.w, d: f.d - snug, step: 0 }, { w: f.w, d: f.d + snug, step: 0 }); }
-    const found = [], score = r => { r.gain = base.cost - r.cost; r.score = r.gain - (r.n - 1) * Math.min(0.05, bar()) * total; return r; };
+    const found = [], score = r => { r.gain = base.cost - r.cost; r.score = r.gain - (r.n - 1) * Math.min(0.05, bar()) * total - (force ? 0.6 * sh.volume * (1 - 2 * r.least / sh.volume) : 0); return r; };
     let best = null;
-    const see = c => { for (const r of tryCut(n.lo, sh, c.w, c.d, base.fits ? Math.max(0.05 * total, base.cost - (best ? Math.min(0, best.gain) : 0)) : Infinity)) { score(r); r.step = c.step; found.push(r); if (!best || r.score > best.score) best = r; } };
+    const see = c => { for (const r of tryCut(n.lo, sh, c.w, c.d, base.fits && !force ? Math.max(0.05 * total, base.cost - (best ? Math.min(0, best.gain) : 0)) : Infinity)) { score(r); r.step = c.step; found.push(r); if (!best || r.score > best.score) best = r; } };
     for (let i = 0; i < list.length; i++) { see(list[i]); if (i % 12 === 11) { onStep(i / list.length * 0.85); await tick(); if (cancelled) return { base, best }; } }
     // slide and tilt the most promising ones a little: a neck is rarely quite level
     for (const c0 of found.filter(r => r.step).sort((a, b) => b.score - a.score).slice(0, 3)) { let c = c0; for (const s of [0.5, 0.25]) {
@@ -402,7 +402,7 @@ export function makeEngine(M, Reducer) {
     } await tick(); if (cancelled) return { base, best }; }
     if (best) best.plan = [best];
     // two arms only pay off when both come off, so try the well-hidden cuts together as well
-    if (S.goal !== 'fit' || !base.fits) {
+    if (!force && (S.goal !== 'fit' || !base.fits)) {
       const good = []; for (const r of found.filter(r => r.vis < 0.55 * r.len).sort((a, b) => b.score - a.score)) { if (good.length >= 9) break; if (!good.some(g => Math.abs(dot(g.w, r.w)) > 0.97 && Math.abs(dot(g.w, r.w) * r.d - g.d) < sh.diag * 0.03 && (!g.spot || !r.spot || Math.hypot(...add(g.spot.at, mul(r.spot.at, -1))) < sh.diag * 0.08))) good.push(r); }
       const together = plan => {   // each next cut goes to the biggest piece left
         let list = [{ m: n.lo, sh, keep: true }], c = 0;
@@ -522,7 +522,7 @@ export function makeEngine(M, Reducer) {
     const s = trace(all[0], w, d); all.forEach(q => q.m.delete()); return s && { ...s, side, id: l.id };
   }
   function slide({ id, n, d, at, side }) { const l = state.leaves.find(q => q.id === id); light(l); const w = unit(n); return { seam: one(l, w, d, add(at, mul(w, d - dot(at, w))), side) }; }
-  function cutSeams({ list }) {   // every picked seam in one go; each finds the piece it now lies on
+  function apply(list) {   // every picked seam in one go; each finds the piece it now lies on
     let leaves = [...state.leaves], done = 0;
     for (const { id, n, d, at, side = 0 } of list) {
       const w = unit(n), home = state.leaves.find(l => l.id === id); let best = null;
@@ -533,9 +533,32 @@ export function makeEngine(M, Reducer) {
       const kids = split(best.l, w, d, { at, side }); if (!kids) continue;
       leaves.splice(leaves.indexOf(best.l), 1, ...kids); done++;
     }
+    return { leaves, done };
+  }
+  function cutSeams({ list }) {
+    const { leaves, done } = apply(list);
     if (!done) throw new Error('Those seams no longer cross the model.');
     commit({ leaves, over: state.over });
     return { cut: done, asked: list.length };
+  }
+  // one more seam on top of the ones in the list: the best way to split the biggest part that is left
+  let trial = null;
+  async function moreSeam({ list }, progress) {
+    cancelled = false;
+    const key = q => q.map(s => [s.id, s.d, ...s.at].join()).join('|'), k = key(list);
+    if (!trial || trial.key !== k || trial.state !== state) trial = { leaves: apply(list).leaves, state, skip: new Set() };
+    trial.key = k;
+    for (const n of [...trial.leaves].sort((a, b) => b.man.volume() - a.man.volume())) {
+      if (trial.skip.has(n)) continue;
+      const { best } = await bestCut(n, f => progress(`seam ${list.length + 1}: trying planes ${Math.round(f * 100)}%`), true); if (cancelled) return { seam: null, stopped: true };
+      const all = best && sever(n.lo, best.w, best.d, best.spot, dustOf(n.sh)); if (!all) { trial.skip.add(n); continue; }
+      const limb = best.spot ? all[0] : [...all].sort((a, b) => a.m.volume() - b.m.volume()).at(-2), t = trace(limb, best.w, best.d), home = state.leaves.find(l => under(n, l)), side = limb.side; all.forEach(p => p.m.delete());
+      if (!t) { trial.skip.add(n); continue; }
+      const kids = split(n, t.n, t.d, { at: t.at, side }); if (!kids) { trial.skip.add(n); continue; }
+      trial.leaves.splice(trial.leaves.indexOf(n), 1, ...kids); const seam = { ...t, side, id: home.id }; trial.key = key([...list, seam]);
+      return { seam };
+    }
+    return { seam: null };
   }
 
   /* ---------- joints ---------- */
@@ -665,7 +688,7 @@ export function makeEngine(M, Reducer) {
   function dirInto(n, h) { for (let q = n; q && q.cut; q = q.parent) if (q.cut === h.cut) return mul(h.w, q.side); return h.w; }
 
   /* ---------- loading ---------- */
-  function clear() { field = null; for (const n of made) { if (n.lo && n.lo !== n.man) n.lo.delete(); n.man.delete(); } made = []; past = []; future = []; cache = new Map(); state = null; root = null; }
+  function clear() { field = null; trial = null; for (const n of made) { if (n.lo && n.lo !== n.man) n.lo.delete(); n.man.delete(); } made = []; past = []; future = []; cache = new Map(); state = null; root = null; }
   let source = null;   // the solid as it came, before up axis and size
   function loadSolid(solid, meta) { if (source) source.solid.delete(); source = { solid, ...meta }; }
   function setup({ up = 'z', height = 0 }) {
@@ -716,6 +739,7 @@ export function makeEngine(M, Reducer) {
       case 'reset': { const kids = made.filter(n => !n.parent && n !== root); commit({ leaves: kids.length ? kids : [root], over: {} }); break; }
       case 'seams': return natural(progress);
       case 'autoseams': return autoSeams(msg, progress);
+      case 'moreseam': return moreSeam(msg, progress);
       case 'seamat': return seamAt(msg);
       case 'slide': return slide(msg);
       case 'cutseams': extra.seamed = cutSeams(msg); break;

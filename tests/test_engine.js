@@ -96,6 +96,11 @@ function check(name, r) {
     const c = await e.handle({ do: 'cutseams', list: a.seams }); check(name + ' auto seams', c); await e.handle({ do: 'undo' }); const d = await e.handle({ do: 'auto' }), v = q => q.pieces.map(p => Math.round(p.volume / 50)).sort((x, y) => x - y).join();
     ok(name + ' auto seams match auto cut', v(c) === v(d) && c.seamed.cut === a.seams.length, v(c) + ' vs ' + v(d));
   }
+  { // more seams, one at a time
+    let q = await e.handle({ do: 'sample', name: 'robot', settings: { ...plain, joint: 'pins', hide: 60 } }); const V = q.info.volume, { seams } = await e.handle({ do: 'autoseams' }), list = [...seams];
+    for (let i = 0; i < 4; i++) { const { seam } = await e.handle({ do: 'moreseam', list }); ok('one more seam ' + i, !!seam); if (seam) list.push(seam); }
+    q = await e.handle({ do: 'cutseams', list }); check('more seams', q); ok('more seams cut', q.seamed.cut === list.length && q.pieces.length >= list.length + 1 && near(q.pieces.reduce((s, p) => s + p.volume, 0), V, 1e-3), `${q.seamed.cut} of ${list.length}, ${q.pieces.length}`);
+  }
   r = await e.handle({ do: 'sample', name: 'table' }); r = await e.handle({ do: 'auto' }); check('hidden table', r); ok('legs part from the top', r.hidden > 0.95 && r.pieces.every(p => p.fits), r.hidden);
   await e.handle({ do: 'sample', name: 'robot', settings: plain }); await e.handle({ do: 'auto' });
 }
