@@ -1,6 +1,6 @@
 // The geometry behind Print Cutter: repair, analysis, cutting, turning, joints and packing.
 // Works on solids from the Manifold library (vendor/manifold.js). Units are mm, Z is up.
-import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.3.0';
+import { readModel, writeSTL, write3MF, zip } from './files.js?v=1.4.0';
 
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
@@ -417,7 +417,8 @@ export function makeEngine(M, Reducer) {
     }
     return { base, best };
   }
-  async function auto({ ids }, progress) {
+  // with note, nothing is cut for good: note(piece, cut) hears of each cut before it is tried on
+  async function auto({ ids }, progress, note) {
     cancelled = false;
     let leaves = [...state.leaves]; const todo = new Set(pick(ids)), start = leaves.length; let cuts = 0, capped = false;
     while (todo.size && !cancelled) {
@@ -430,12 +431,12 @@ export function makeEngine(M, Reducer) {
       todo.delete(n);
       if (!r.best || (r.base.fits && r.best.gain < (r.best.n - 1) * bar() * total) || leaves.length + r.best.n - 1 > S.max + (r.base.fits ? 0 : 2)) continue;
       let big = n; for (const c of r.best.plan || [r.best]) {
-        const kids = split(big, c.w, c.d, c.spot); if (!kids) continue;
+        note?.(big, c); const kids = split(big, c.w, c.d, c.spot); if (!kids) continue;
         leaves.splice(leaves.indexOf(big), 1, ...kids); todo.delete(big); kids.forEach(k => todo.add(k)); cuts++;
         big = leaves.filter(l => under(l, n)).reduce((a, b) => b.man.volume() > a.man.volume() ? b : a);
       }
     }
-    if (cuts) commit({ leaves, over: state.over });
+    if (cuts && !note) commit({ leaves, over: state.over });
     return { cuts, made: leaves.length - start, capped, stopped: cancelled };
   }
 
@@ -505,20 +506,31 @@ export function makeEngine(M, Reducer) {
     let seen = 0, spare = null; for (const t of tries) { if (seen++ > 14) break; const s = one(l, t.w, t.d, p); if (s && !nick(s)) return { seam: s }; spare ||= s; }
     return { seam: spare };
   }
-  function one(l, w, d, p) {   // the seam a plane makes on the limb at p
-    const all = sever(l.lo, w, d, { at: p, side: 0 }, dustOf(light(l).sh)); if (!all) return null;
-    const s = trace(all[0], w, d); all.forEach(q => q.m.delete()); return s && { ...s, id: l.id };
+  // the cuts Auto cut would make, handed over as seams. A cut through several limbs becomes one seam for each
+  async function autoSeams(msg, progress) {
+    const seams = [];
+    const auto_ = await auto(msg, progress, (n, c) => {
+      const all = sever(light(n).lo, c.w, c.d, c.spot, dustOf(n.sh)); if (!all) return;
+      const home = state.leaves.find(l => under(n, l)), limbs = c.spot ? [all[0]] : [...all].sort((a, b) => a.m.volume() - b.m.volume()).slice(0, -1);
+      for (const p of limbs) { const s = trace(p, c.w, c.d); if (s) seams.push({ ...s, side: p.side, id: home.id }); }
+      all.forEach(p => p.m.delete());
+    });
+    return { seams, auto: auto_ };
   }
-  function slide({ id, n, d, at }) { const l = state.leaves.find(q => q.id === id); light(l); const w = unit(n); return { seam: one(l, w, d, add(at, mul(w, d - dot(at, w)))) }; }
+  function one(l, w, d, p, side = 0) {   // the seam a plane makes on the limb at p
+    const all = sever(l.lo, w, d, { at: p, side }, dustOf(light(l).sh)); if (!all) return null;
+    const s = trace(all[0], w, d); all.forEach(q => q.m.delete()); return s && { ...s, side, id: l.id };
+  }
+  function slide({ id, n, d, at, side }) { const l = state.leaves.find(q => q.id === id); light(l); const w = unit(n); return { seam: one(l, w, d, add(at, mul(w, d - dot(at, w))), side) }; }
   function cutSeams({ list }) {   // every picked seam in one go; each finds the piece it now lies on
     let leaves = [...state.leaves], done = 0;
-    for (const { id, n, d, at } of list) {
+    for (const { id, n, d, at, side = 0 } of list) {
       const w = unit(n), home = state.leaves.find(l => l.id === id); let best = null;
       for (const l of leaves) { if (!home || !under(l, home)) continue; const all = sever(light(l).lo, w, d, null, dustOf(l.sh)); if (!all) continue;
         let g = 1e30; for (const p of all) { const { verts: v } = meshOf(p.m); for (let i = 0; i < v.length; i += 3) if (Math.abs(v[i] * w[0] + v[i + 1] * w[1] + v[i + 2] * w[2] - d) < 0.02) g = Math.min(g, Math.hypot(v[i] - at[0], v[i + 1] - at[1], v[i + 2] - at[2])); p.m.delete(); }
         if (!best || g < best.g) best = { l, g }; }
       if (!best || best.g > root.sh.diag * 0.02) continue;
-      const kids = split(best.l, w, d, { at, side: 0 }); if (!kids) continue;
+      const kids = split(best.l, w, d, { at, side }); if (!kids) continue;
       leaves.splice(leaves.indexOf(best.l), 1, ...kids); done++;
     }
     if (!done) throw new Error('Those seams no longer cross the model.');
@@ -703,6 +715,7 @@ export function makeEngine(M, Reducer) {
       case 'redo': if (future.length) { past.push(state); state = future.pop(); } break;
       case 'reset': { const kids = made.filter(n => !n.parent && n !== root); commit({ leaves: kids.length ? kids : [root], over: {} }); break; }
       case 'seams': return natural(progress);
+      case 'autoseams': return autoSeams(msg, progress);
       case 'seamat': return seamAt(msg);
       case 'slide': return slide(msg);
       case 'cutseams': extra.seamed = cutSeams(msg); break;

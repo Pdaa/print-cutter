@@ -1,5 +1,5 @@
 // Runs the engine off the page's main thread, so the view stays smooth while it works.
-import { start } from './start.js?v=1.3.0';
+import { start } from './start.js?v=1.4.0';
 let engine = null, queue = Promise.resolve();
 const ready = start().then(e => { engine = e; postMessage({ ready: true }); }).catch(e => postMessage({ failed: String(e && e.message || e) }));
 onmessage = ({ data }) => {

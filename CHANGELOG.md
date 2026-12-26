@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.4.0 — 2026-12-26
+- Auto seams: picks the best seams and shows them on the model, so you can change them before cutting.
+
 ## v1.3.0 — 2026-12-26
 - Select seams: pick right on the model where it should come apart. Natural seams are shown as lines, the seam under the pointer lights up, and all picked seams are cut together. The cutting plane is still there, folded away.
 

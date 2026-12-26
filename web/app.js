@@ -1,8 +1,8 @@
 // The page: controls, the 3D view and the files. The geometry itself is in engine.js, run by worker.js.
 import * as THREE from 'three';
-import { OrbitControls } from './vendor/OrbitControls.js?v=1.3.0';
+import { OrbitControls } from './vendor/OrbitControls.js?v=1.4.0';
 
-const APP_VERSION = '1.3.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
+const APP_VERSION = '1.4.0';   // also in package.json and every ?v= (checked by tests/test_engine.js)
 const $ = id => document.getElementById(id);
 $('ver').textContent = 'v' + APP_VERSION;
 
@@ -30,13 +30,13 @@ const waiting = new Map();
 const engineReady = new Promise((done, failed) => {
   const here = async () => {
     try {
-      const { start } = await import('./start.js?v=1.3.0'), e = await start(); let queue = Promise.resolve();
+      const { start } = await import('./start.js?v=1.4.0'), e = await start(); let queue = Promise.resolve();
       send = (msg, progress) => { const run = queue.then(() => e.handle(msg, progress)); queue = run.catch(() => {}); return run; };
       cancel = () => e.cancel(); done();
     } catch (e) { failed(e); }
   };
   try {
-    const w = new Worker(new URL('./worker.js?v=1.3.0', import.meta.url), { type: 'module' }); let up = false;
+    const w = new Worker(new URL('./worker.js?v=1.4.0', import.meta.url), { type: 'module' }); let up = false;
     w.onerror = () => { if (!up) { up = true; here(); } };
     w.onmessage = ({ data }) => {
       if (data.ready) { up = true; done(); return; }
@@ -66,7 +66,7 @@ async function ask(msg, then) {
 function lock() {
   const b = jobs > 0;
   $('busy').classList.toggle('hide', !b); if (!b) $('stop').classList.add('hide');
-  for (const id of ['auto', 'cut', 'snap', 'pickseams', 'cutseams', 'allseams', 'noseams', 'join', 'lay', 'autoturn', 'autoone', 'dlplates', 'dlparts']) $(id).disabled = b || !R;
+  for (const id of ['auto', 'cut', 'snap', 'pickseams', 'autoseams', 'cutseams', 'allseams', 'noseams', 'join', 'lay', 'autoturn', 'autoone', 'dlplates', 'dlparts']) $(id).disabled = b || !R;
   $('undo').disabled = b || !R?.canUndo; $('redo').disabled = b || !R?.canRedo; if (!b) { $('cutseams').disabled = $('noseams').disabled = !chosen.length; $('allseams').disabled = !offered.length; } $('reset').disabled = b || !R || (R.pieces.length < 2 && !R.canUndo);
 }
 $('stop').onclick = () => cancel();
@@ -281,15 +281,15 @@ function drawSeams() {
 }
 function seamPanel() {
   $('pickseams').setAttribute('aria-pressed', seaming); $('pickseams').textContent = seaming ? 'Done selecting' : 'Select seams'; $('seambox').classList.toggle('hide', !seaming);
-  $('seamhint').textContent = !seaming ? 'Pick right on the model where it should come apart.' : hover ? `${chosen.includes(hover) ? 'Click to take this seam away.' : 'Click to keep this seam.'} ${Math.round(hover.hidden * 100)}% hidden.` : 'Thin lines are natural seams. Point anywhere to see a seam, click to keep it. Drag to turn the view.';
+  $('seamhint').textContent = !seaming ? 'Pick right on the model where it should come apart, or let Auto seams pick for you with the Auto cut settings.' : hover ? `${chosen.includes(hover) ? 'Click to take this seam away.' : 'Click to keep this seam.'} ${Math.round(hover.hidden * 100)}% hidden.` : 'Thin lines are natural seams. Point anywhere to see a seam, click to keep it. Drag to turn the view.';
   $('chosen').textContent = ''; chosen.forEach((q, i) => { const b = document.createElement('button'); b.textContent = `S${i + 1} · ${Math.round(q.hidden * 100)}%`; b.title = 'Share of this seam that is hidden'; b.setAttribute('aria-pressed', q === active); b.onclick = () => { active = q; seamPanel(); tagAll(); draw(); }; $('chosen').append(b); });
   $('sliderow').classList.toggle('hide', !active); if (active) { $('slide').value = active.moved || 0; $('slideo').textContent = (active.moved || 0).toFixed(1) + ' mm'; }
   $('cutseams').textContent = chosen.length ? `Cut ${many(chosen.length, 'seam')}` : 'Cut seams'; if (!jobs) { $('cutseams').disabled = $('noseams').disabled = !chosen.length; $('allseams').disabled = !offered.length; }
 }
-function setSeaming(on) {
+function setSeaming(on, load = true) {
   if (on === seaming || (on && !R)) return;
   seaming = on; hover = active = null; chosen = []; offered = []; turnNo++;
-  if (on) { blade.visible = false; setDraw(false); setLay(false); picked.clear(); if (view !== 'whole') setView('whole'); loadSeams(); }
+  if (on) { blade.visible = false; setDraw(false); setLay(false); picked.clear(); if (view !== 'whole') setView('whole'); if (load) loadSeams(); }
   $('stage').classList.toggle('aim', on); paint(); if (R) tagAll(); selection(); aim(); seamPanel(); drawSeams();
 }
 async function loadSeams() {
@@ -318,13 +318,24 @@ function keep(q) {
 function hoverSeam(e) { const t = pointAt(e); if (!t) { wanted = null; setHover(null); return; } const q = nearSeam(t.p, t.id); if (q) { wanted = null; setHover(q); } else seamUnder(t); }
 function clickSeam(e) { const t = pointAt(e); if (!t || jobs) return; const q = nearSeam(t.p, t.id); if (q) { setHover(q); keep(q); } else seamUnder({ ...t, keep: true }); }
 $('pickseams').onclick = () => setSeaming(!seaming);
+$('autoseams').onclick = async () => {   // picks what Auto cut would cut, but leaves the cutting to you
+  if (!R || jobs) return; const ids = seaming ? [] : [...picked]; message = '';
+  if (seaming) { chosen = []; active = null; seamPanel(); tagAll(); drawSeams(); } else { setSeaming(true, false); }
+  const no = turnNo; jobs++; lock(); $('busyt').textContent = 'looking for seams'; $('stop').classList.remove('hide');
+  try {
+    if (!offered.length) { const r = await send({ do: 'seams' }, t => { $('busyt').textContent = t; }); if (no === turnNo) offered = r.seams; drawSeams(); }
+    const r = await send({ do: 'autoseams', ids, settings: settings() }, t => { $('busyt').textContent = t.replace(/^cut/, 'seam'); });
+    if (no === turnNo && seaming) { chosen = r.seams; active = chosen.at(-1) || null; if (!chosen.length && !r.auto.stopped) message = P.goal === 'fit' ? 'It already fits the plate, so it needs no seams.' : 'No seam saves enough support to be worth it. Try least support, or pick your own.'; else if (r.auto.capped) message = 'Stopped at the most parts allowed. Raise Max parts for more seams.'; }
+  } catch (e) { message = String(e && e.message || e); }
+  jobs--; lock(); warn(); seamPanel(); tagAll(); drawSeams();
+};
 $('allseams').onclick = () => { for (const q of offered) if (!chosen.includes(q)) chosen.push(q); active = chosen.at(-1) || null; seamPanel(); tagAll(); drawSeams(); };
 $('noseams').onclick = () => { chosen = []; active = null; seamPanel(); tagAll(); drawSeams(); };
-$('cutseams').onclick = () => { const list = chosen.map(({ id, n, d, at }) => ({ id, n, d, at })); if (!list.length) return; const p = ask({ do: 'cutseams', list }, () => { setSeaming(false); picked.clear(); setView('apart', false); }); p.then(r => { fitIfNew(); if (r?.seamed && r.seamed.cut < r.seamed.asked) { message = `${r.seamed.cut} of ${r.seamed.asked} seams were cut. The others no longer crossed a part.`; warn(); } }); };
+$('cutseams').onclick = () => { const list = chosen.map(({ id, n, d, at, side }) => ({ id, n, d, at, side })); if (!list.length) return; const p = ask({ do: 'cutseams', list }, () => { setSeaming(false); picked.clear(); setView('apart', false); }); p.then(r => { fitIfNew(); if (r?.seamed && r.seamed.cut < r.seamed.asked) { message = `${r.seamed.cut} of ${r.seamed.asked} seams were cut. The others no longer crossed a part.`; warn(); } }); };
 let sliding = false;
 $('slide').addEventListener('input', async () => {   // moves the last seam along the limb
   const q = active; if (!q) return; q.moved = +$('slide').value; $('slideo').textContent = q.moved.toFixed(1) + ' mm'; if (sliding) return; sliding = true;
-  let at; do { at = q.moved; q.d0 ??= q.d; q.at0 ??= q.at; const r = await send({ do: 'slide', id: q.id, n: q.n, d: q.d0 + at, at: q.at0 }, () => {}).catch(() => null); if (r?.seam) { const { d, at: a, segs, hidden } = r.seam; Object.assign(q, { d, at: a, segs, hidden }); } } while (at !== q.moved);
+  let at; do { at = q.moved; q.d0 ??= q.d; q.at0 ??= q.at; const r = await send({ do: 'slide', side: q.side, id: q.id, n: q.n, d: q.d0 + at, at: q.at0 }, () => {}).catch(() => null); if (r?.seam) { const { d, at: a, segs, hidden } = r.seam; Object.assign(q, { d, at: a, segs, hidden }); } } while (at !== q.moved);
   sliding = false; seamPanel(); tagAll(); drawSeams();
 });
 
